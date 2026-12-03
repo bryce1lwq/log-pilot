@@ -1,0 +1,121 @@
+export interface AppConfig {
+  projectPath: string;
+  ddlPath: string;
+  packagePrefix: string;
+  apiBaseUrl: string;
+  apiKey: string;
+  modelName: string;
+  maxClusters: number;
+}
+
+export interface StackFrame {
+  className: string;
+  methodName: string;
+  fileName: string;
+  lineNumber: number | null;
+  rawLine: string;
+  isBusiness: boolean;
+}
+
+export interface ErrorCluster {
+  id: string;
+  fingerprint: string;
+  exceptionType: string;
+  message: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  sampleTraceId: string | null;
+  businessFrame: StackFrame | null;
+  frames: StackFrame[];
+  rawSample: string;
+}
+
+export interface LogScanResult {
+  fileName: string;
+  fileSizeBytes: number;
+  totalLines: number;
+  elapsedMs: number;
+  totalErrorEvents: number;
+  clusters: ErrorCluster[];
+}
+
+export interface ScanProgressEvent {
+  bytesRead: number;
+  totalBytes: number;
+  linesScanned: number;
+  clustersFound: number;
+}
+
+export interface SanitizeHit {
+  ruleName: string;
+  count: number;
+}
+
+export interface SanitizeResult {
+  sanitizedText: string;
+  totalHits: number;
+  hits: SanitizeHit[];
+}
+
+export interface CodeSnippet {
+  className: string;
+  filePath: string;
+  targetLine: number;
+  startLine: number;
+  endLine: number;
+  code: string;
+  mapperXmlPath: string | null;
+  mapperXmlSnippet: string | null;
+}
+
+export interface DdlMatch {
+  tableName: string;
+  ddl: string;
+}
+
+export interface DiagnosisCase {
+  id: string;
+  createdAt: string;
+  exceptionType: string;
+  fingerprint: string;
+  summary: string;
+  rootCause: string;
+  verifySql: string;
+  replyTemplate: string;
+}
+
+export interface SqlGuardReport {
+  totalSqlBlocks: number;
+  allReadOnly: boolean;
+  blockedStatements: string[];
+  safeSqls: string[];
+}
+
+export interface PreparedContext {
+  sanitized: SanitizeResult;
+  codeSnippets: CodeSnippet[];
+  ddlMatches: DdlMatch[];
+  relatedCases: DiagnosisCase[];
+}
+
+export type StreamChunkEvent =
+  | { event: "delta"; data: { content: string } }
+  | { event: "done"; data: { fullContent: string; sqlGuard: SqlGuardReport } }
+  | { event: "error"; data: { message: string } };
+
+export interface DemoWorkspaceInfo {
+  logFilePath: string;
+  projectPath: string;
+  ddlPath: string;
+  packagePrefix: string;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  endpoint: string;
+  model: string;
+  latencyMs: number;
+  replyPreview: string;
+  message: string;
+}
