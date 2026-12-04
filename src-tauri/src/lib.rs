@@ -8,8 +8,8 @@ mod sanitizer;
 mod store;
 
 use models::{
-    AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, LlmTestResult, LogScanResult,
-    PreparedContext, ScanProgressEvent, StreamChunkEvent,
+    AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, LlmModelsResult, LlmTestResult,
+    LogScanResult, PreparedContext, ScanProgressEvent, StreamChunkEvent,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -87,6 +87,16 @@ async fn prepare_diagnosis_context(
 }
 
 #[tauri::command]
+fn get_default_prompt() -> String {
+    llm_client::DEFAULT_SYSTEM_PROMPT.to_string()
+}
+
+#[tauri::command]
+async fn list_llm_models(config: AppConfig) -> Result<LlmModelsResult, String> {
+    llm_client::list_models(&config).await
+}
+
+#[tauri::command]
 async fn test_llm_connection(config: AppConfig) -> Result<LlmTestResult, String> {
     llm_client::test_connection(&config).await
 }
@@ -148,6 +158,8 @@ pub fn run() {
             scan_log_file,
             parse_pasted_log,
             prepare_diagnosis_context,
+            get_default_prompt,
+            list_llm_models,
             test_llm_connection,
             start_ai_diagnosis,
             list_cases,

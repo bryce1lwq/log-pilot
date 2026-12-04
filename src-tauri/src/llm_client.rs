@@ -1,5 +1,6 @@
 use crate::models::{
-    AppConfig, ErrorCluster, LlmTestResult, PreparedContext, SqlGuardReport, StreamChunkEvent,
+    AppConfig, ErrorCluster, LlmModelsResult, LlmTestResult, PreparedContext, SqlGuardReport,
+    StreamChunkEvent,
 };
 use futures_util::StreamExt;
 use regex::Regex;
@@ -67,8 +68,7 @@ fn strip_sql_comments(sql: &str) -> String {
     out
 }
 
-pub fn build_prompt(cluster: &ErrorCluster, ctx: &PreparedContext) -> (String, String) {
-    let system_prompt = r#"你是资深 Java 架构师与政企财务/业务系统线上排障专家。
+pub const DEFAULT_SYSTEM_PROMPT: &str = r#"你是资深 Java 架构师与政企财务/业务系统线上排障专家。
 请严格基于用户提供的【已脱敏报错堆栈】、【本地 Java 源码片段】、【关联表 DDL】以及【历史排障案例】进行精准归因，禁止脱离上下文胡乱猜测。
 
 请使用清晰的中文 Markdown，按以下 4 个章节输出：
@@ -83,8 +83,19 @@ pub fn build_prompt(cluster: &ErrorCluster, ctx: &PreparedContext) -> (String, S
 
 ## 4. 修复建议与现场回复话术
 - **代码/配置修复建议**：给出简洁可落地的防御性代码或配置检查项。
-- **给现场交付/用户的回复话术**：一段可直接复制发到工单或沟通群的专业、温和回复。"#
-        .to_string();
+- **给现场交付/用户的回复话术**：一段可直接复制发到工单或沟通群的专业、温和回复。"#;
+
+pub fn build_prompt(
+    cluster: &ErrorCluster,
+    ctx: &PreparedContext,
+    custom_prompt: &str,
+) -> (String, String) {
+    let trimmed_custom = custom_prompt.trim();
+    let system_prompt = if trimmed_custom.is_empty() {
+        DEFAULT_SYSTEM_PROMPT.to_string()
+    } else {
+        trimmed_custom.to_string()
+    };
 
     let mut user_prompt = format!(
         "### 异常摘要\n- 异常类型：{}\n- 异常信息：{}\n- 聚合出现次数：{} 次（时间范围：{} ~ {}）\n- TraceId 样本：{}\n\n### 已脱敏报错堆栈\n```text\n{}\n```\n",
@@ -155,6 +166,122 @@ pub fn resolve_chat_completions_endpoint(raw_base: &str) -> Result<String, Strin
     }
 }
 
+pub fn resolve_models_endpoint(raw_base: &str) -> Result<String, String> {
+    let trimmed = raw_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("API Base URL 不能为空".to_string());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("API Base URL 必须以 http:// 或 https:// 开头".to_string());
+    }
+    if trimmed.ends_with("/models") {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        return Ok(format!("{prefix}/models"));
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    if !after_scheme.contains('/') {
+        Ok(format!("{trimmed}/v1/models"))
+    } else {
+        Ok(format!("{trimmed}/models"))
+    }
+}
+
+fn parse_model_ids(v: &serde_json::Value) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut push_item = |item: &serde_json::Value| {
+        let id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(|x| x.as_str()))
+            .or_else(|| item.get("name").and_then(|x| x.as_str()));
+        if let Some(raw) = id {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !models.iter().any(|m| m == trimmed) {
+                models.push(trimmed.to_string());
+            }
+        }
+    };
+
+    if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            push_item(item);
+        }
+    } else if let Some(arr) = v.get("models").and_then(|d| d.as_array()) {
+        for item in arr {
+            push_item(item);
+        }
+    } else if let Some(arr) = v.as_array() {
+        for item in arr {
+            push_item(item);
+        }
+    }
+
+    models.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    models
+}
+
+struct SseLineBuffer {
+    bytes: Vec<u8>,
+}
+
+impl SseLineBuffer {
+    fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.bytes.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+
+        for (idx, &b) in self.bytes.iter().enumerate() {
+            if b == b'\n' {
+                let mut slice = &self.bytes[start..idx];
+                if let Some(stripped) = slice.strip_suffix(b"\r") {
+                    slice = stripped;
+                }
+                lines.push(decode_utf8_line(slice));
+                start = idx + 1;
+            }
+        }
+
+        if start > 0 {
+            self.bytes.drain(..start);
+        }
+
+        lines
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let mut slice = self.bytes.as_slice();
+        if let Some(stripped) = slice.strip_suffix(b"\r") {
+            slice = stripped;
+        }
+        let line = decode_utf8_line(slice);
+        self.bytes.clear();
+        if line.trim().is_empty() {
+            None
+        } else {
+            Some(line)
+        }
+    }
+}
+
+fn decode_utf8_line(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn supports_custom_temperature(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
@@ -222,6 +349,58 @@ fn extract_content_value(content: &serde_json::Value) -> Option<String> {
 
 fn is_local_endpoint(url: &str) -> bool {
     url.contains("localhost") || url.contains("127.0.0.1") || url.contains("[::1]")
+}
+
+pub async fn list_models(config: &AppConfig) -> Result<LlmModelsResult, String> {
+    let endpoint = resolve_models_endpoint(&config.api_base_url)?;
+    let api_key = config.api_key.trim();
+    if api_key.is_empty() && !is_local_endpoint(&endpoint) {
+        return Err("请先填写 API Key 后再拉取远程模型列表".to_string());
+    }
+
+    let client = build_http_client(15)?;
+    let mut req = client
+        .get(&endpoint)
+        .header(reqwest::header::ACCEPT, "application/json");
+
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("拉取模型列表失败 ({endpoint}): {}", format_reqwest_error(&e)))?;
+
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取模型列表响应失败: {}", format_reqwest_error(&e)))?;
+
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|v| extract_api_error(&v))
+            .unwrap_or_else(|| body_text.chars().take(300).collect());
+        return Err(format!("获取模型列表失败 ({status}): {detail}"));
+    }
+
+    let v: serde_json::Value = serde_json::from_str(&body_text).map_err(|_| {
+        let snippet: String = body_text.chars().take(200).collect();
+        format!("模型接口返回了非 JSON 响应: {snippet}")
+    })?;
+
+    if let Some(api_err) = extract_api_error(&v) {
+        return Err(format!("模型接口返回错误: {api_err}"));
+    }
+
+    let models = parse_model_ids(&v);
+    if models.is_empty() {
+        return Err("接口返回成功，但未找到可用模型列表".to_string());
+    }
+
+    Ok(LlmModelsResult { endpoint, models })
 }
 
 pub async fn test_connection(config: &AppConfig) -> Result<LlmTestResult, String> {
@@ -321,7 +500,7 @@ where
         return Err("Model Name 不能为空，请在「设置」中填写模型名称".to_string());
     }
 
-    let (system_prompt, user_prompt) = build_prompt(cluster, ctx);
+    let (system_prompt, user_prompt) = build_prompt(cluster, ctx, &config.custom_prompt);
     let client = build_http_client(120)?;
 
     let mut payload = json!({
@@ -398,7 +577,7 @@ where
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut line_buffer = SseLineBuffer::new();
     let mut full_content = String::new();
 
     let mut handle_sse_line = |line: &str| -> Result<(), String> {
@@ -429,18 +608,13 @@ where
     while let Some(chunk_res) = stream.next().await {
         let bytes = chunk_res
             .map_err(|e| format!("读取流式响应失败: {}", format_reqwest_error(&e)))?;
-        let text = String::from_utf8_lossy(&bytes);
-        buffer.push_str(&text);
-
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].to_string();
-            buffer.drain(..=pos);
+        for line in line_buffer.push_chunk(&bytes) {
             handle_sse_line(&line)?;
         }
     }
 
-    if !buffer.trim().is_empty() {
-        handle_sse_line(&buffer)?;
+    if let Some(line) = line_buffer.finish() {
+        handle_sse_line(&line)?;
     }
 
     if full_content.trim().is_empty() {
@@ -585,5 +759,143 @@ DELETE FROM t_expense_bill WHERE id = 1;
         assert!(!supports_custom_temperature("o3-mini"));
         assert!(supports_custom_temperature("gpt-4o-mini"));
         assert!(supports_custom_temperature("deepseek-chat"));
+    }
+
+    #[test]
+    fn sse_line_buffer_preserves_multibyte_utf8_across_chunk_boundaries() {
+        let raw = "data: {\"choices\":[{\"delta\":{\"content\":\"结果解读：排查空值 💡\"}}]}\r\ndata: [DONE]\n";
+        let bytes = raw.as_bytes();
+
+        // Feed byte-by-byte to split every single multi-byte UTF-8 sequence across chunks
+        let mut buf = SseLineBuffer::new();
+        let mut lines = Vec::new();
+        for b in bytes.chunks(1) {
+            lines.extend(buf.push_chunk(b));
+        }
+        if let Some(last) = buf.finish() {
+            lines.push(last);
+        }
+
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains('\u{FFFD}'));
+        assert_eq!(
+            lines[0],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"结果解读：排查空值 💡\"}}]}"
+        );
+        assert_eq!(lines[1], "data: [DONE]");
+
+        // Also verify decoding when split at 2-byte chunks without trailing newline
+        let no_nl = "data: {\"choices\":[{\"delta\":{\"content\":\"结果解读\"}}]}";
+        let mut buf2 = SseLineBuffer::new();
+        let mut lines2 = Vec::new();
+        for chunk in no_nl.as_bytes().chunks(2) {
+            lines2.extend(buf2.push_chunk(chunk));
+        }
+        if let Some(last) = buf2.finish() {
+            lines2.push(last);
+        }
+        assert_eq!(lines2, vec![no_nl.to_string()]);
+    }
+
+    #[test]
+    fn resolves_models_endpoint_variants() {
+        assert_eq!(
+            resolve_models_endpoint("https://api.maolaoapi.cc").unwrap(),
+            "https://api.maolaoapi.cc/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://api.maolaoapi.cc/v1/").unwrap(),
+            "https://api.maolaoapi.cc/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://api.maolaoapi.cc/v1/chat/completions").unwrap(),
+            "https://api.maolaoapi.cc/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1").unwrap(),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint("http://localhost:11434/v1").unwrap(),
+            "http://localhost:11434/v1/models"
+        );
+    }
+
+    #[test]
+    fn parses_openai_and_ollama_model_lists() {
+        let openai = json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-6.1-terra" },
+                { "id": "deepseek-chat" },
+                { "id": "gpt-6.1-terra" },
+                { "id": " " }
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&openai),
+            vec!["deepseek-chat".to_string(), "gpt-6.1-terra".to_string()]
+        );
+
+        let ollama = json!({
+            "models": [
+                { "name": "qwen2.5-coder:14b" },
+                { "name": "deepseek-r1:14b" }
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&ollama),
+            vec!["deepseek-r1:14b".to_string(), "qwen2.5-coder:14b".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_prompt_uses_custom_prompt_when_provided() {
+        let cluster = ErrorCluster {
+            id: "c1".to_string(),
+            fingerprint: "fp1".to_string(),
+            exception_type: "java.lang.NullPointerException".to_string(),
+            message: "budgetLimit is null".to_string(),
+            count: 3,
+            first_seen: "2026-12-04 10:00:00".to_string(),
+            last_seen: "2026-12-04 10:05:00".to_string(),
+            sample_trace_id: Some("TR001".to_string()),
+            business_frame: None,
+            frames: vec![],
+            raw_sample: "java.lang.NullPointerException".to_string(),
+        };
+        let ctx = PreparedContext {
+            sanitized: crate::models::SanitizeResult {
+                sanitized_text: "java.lang.NullPointerException".to_string(),
+                total_hits: 0,
+                hits: vec![],
+            },
+            code_snippets: vec![],
+            ddl_matches: vec![],
+            related_cases: vec![],
+        };
+
+        let (default_sys, user_msg) = build_prompt(&cluster, &ctx, "   ");
+        assert_eq!(default_sys, DEFAULT_SYSTEM_PROMPT);
+        assert!(user_msg.contains("java.lang.NullPointerException"));
+
+        let (custom_sys, _) = build_prompt(&cluster, &ctx, "  请仅输出根因和 PostgreSQL 查询语句  ");
+        assert_eq!(custom_sys, "请仅输出根因和 PostgreSQL 查询语句");
+    }
+
+    #[test]
+    fn legacy_config_deserializes_with_default_theme_and_custom_prompt() {
+        let legacy_json = r#"{
+            "projectPath": "/tmp/demo",
+            "ddlPath": "/tmp/schema.sql",
+            "packagePrefix": "com.example",
+            "apiBaseUrl": "https://api.deepseek.com/v1",
+            "apiKey": "sk-test",
+            "modelName": "deepseek-chat",
+            "maxClusters": 50
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.custom_prompt, "");
     }
 }

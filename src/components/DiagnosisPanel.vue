@@ -67,8 +67,8 @@ function handleSaveCase() {
       v-if="!cluster"
       class="flex h-full flex-col items-center justify-center text-center text-slate-500"
     >
-      <Sparkles class="mb-3 h-10 w-10 text-slate-700" />
-      <p class="text-sm font-medium text-slate-300">
+      <Sparkles class="mb-3 h-10 w-10 text-slate-300 dark:text-slate-700" />
+      <p class="text-sm font-medium text-slate-700 dark:text-slate-300">
         在左侧选择一条异常聚类，开始智能诊断
       </p>
       <p class="mt-1.5 max-w-md text-xs text-slate-500">
@@ -80,27 +80,27 @@ function handleSaveCase() {
     <template v-else>
       <!-- Top Summary Header -->
       <div
-        class="border-b border-slate-800 bg-slate-900/70 px-5 py-3.5 shrink-0"
+        class="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-5 py-3.5 shrink-0"
       >
         <div class="flex items-start justify-between gap-4">
           <div class="min-w-0">
             <div class="flex items-center gap-2">
-              <h2 class="truncate text-sm font-bold text-slate-100">
+              <h2 class="truncate text-sm font-bold text-slate-900 dark:text-slate-100">
                 {{ cluster.exceptionType }}
               </h2>
               <span
-                class="rounded-full bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300"
+                class="rounded-full bg-rose-100 dark:bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300"
               >
                 出现 {{ cluster.count }} 次
               </span>
               <span
                 v-if="cluster.sampleTraceId"
-                class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                class="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
               >
                 TraceId: {{ cluster.sampleTraceId }}
               </span>
             </div>
-            <p class="mt-1 truncate text-xs text-slate-400">
+            <p class="mt-1 truncate text-xs text-slate-500 dark:text-slate-400">
               {{ cluster.message || cluster.fingerprint }}
             </p>
           </div>
@@ -108,10 +108,10 @@ function handleSaveCase() {
           <div class="flex shrink-0 items-center gap-2">
             <button
               v-if="markdownReport && !diagnosing"
-              class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
               @click="handleSaveCase"
             >
-              <Check v-if="savedHint" class="h-3.5 w-3.5 text-emerald-400" />
+              <Check v-if="savedHint" class="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
               <BookmarkPlus v-else class="h-3.5 w-3.5" />
               {{ savedHint ? "已沉淀至案例库" : "沉淀案例" }}
             </button>
@@ -136,7 +136,7 @@ function handleSaveCase() {
           class="mt-3 flex flex-wrap items-center gap-2 text-[11px]"
         >
           <span
-            class="flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300"
+            class="flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300"
           >
             <ShieldCheck class="h-3.5 w-3.5" />
             本地已脱敏 {{ context.sanitized.totalHits }} 处敏感信息
@@ -144,18 +144,18 @@ function handleSaveCase() {
           <span
             v-for="hit in context.sanitized.hits"
             :key="hit.ruleName"
-            class="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300"
+            class="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-700 dark:text-slate-300"
           >
             {{ hit.ruleName }} ×{{ hit.count }}
           </span>
           <span
-            class="flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-sky-300"
+            class="flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-50 dark:bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:text-sky-300"
           >
             <Code2 class="h-3.5 w-3.5" />
             命中源码 {{ context.codeSnippets.length }} 处
           </span>
           <span
-            class="flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-violet-300"
+            class="flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-50 dark:bg-violet-500/10 px-2 py-0.5 text-violet-700 dark:text-violet-300"
           >
             <Database class="h-3.5 w-3.5" />
             匹配表 DDL {{ context.ddlMatches.length }} 张
@@ -165,14 +165,14 @@ function handleSaveCase() {
 
       <!-- Tabs -->
       <div
-        class="flex items-center gap-1 border-b border-slate-800 bg-slate-950/60 px-5 pt-2 text-xs shrink-0"
+        class="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-5 pt-2 text-xs shrink-0"
       >
         <button
           class="border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'ai'
-              ? 'border-sky-400 text-sky-300'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
+              ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
           @click="activeTab = 'ai'"
         >
@@ -182,8 +182,8 @@ function handleSaveCase() {
           class="border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'code'
-              ? 'border-sky-400 text-sky-300'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
+              ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
           @click="activeTab = 'code'"
         >
@@ -193,8 +193,8 @@ function handleSaveCase() {
           class="border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'ddl'
-              ? 'border-sky-400 text-sky-300'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
+              ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
           @click="activeTab = 'ddl'"
         >
@@ -204,8 +204,8 @@ function handleSaveCase() {
           class="border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'stack'
-              ? 'border-sky-400 text-sky-300'
-              : 'border-transparent text-slate-400 hover:text-slate-200'
+              ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
           @click="activeTab = 'stack'"
         >
@@ -217,9 +217,9 @@ function handleSaveCase() {
       <div class="flex-1 overflow-y-auto p-5">
         <div
           v-if="preparing"
-          class="flex items-center justify-center py-16 text-xs text-slate-400"
+          class="flex items-center justify-center py-16 text-xs text-slate-500 dark:text-slate-400"
         >
-          <Loader2 class="mr-2 h-4 w-4 animate-spin text-sky-400" />
+          <Loader2 class="mr-2 h-4 w-4 animate-spin text-sky-500 dark:text-sky-400" />
           Rust 正在本地定位 Java 源码并匹配关联表结构...
         </div>
 
@@ -230,20 +230,22 @@ function handleSaveCase() {
             class="rounded-xl border p-3.5"
             :class="
               sqlGuard.allReadOnly
-                ? 'border-emerald-500/35 bg-emerald-500/10'
-                : 'border-amber-500/40 bg-amber-500/10'
+                ? 'border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10'
+                : 'border-amber-500/40 bg-amber-50 dark:bg-amber-500/10'
             "
           >
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-2 text-xs font-semibold">
                 <ShieldCheck
                   v-if="sqlGuard.allReadOnly"
-                  class="h-4 w-4 text-emerald-400"
+                  class="h-4 w-4 text-emerald-600 dark:text-emerald-400"
                 />
-                <ShieldAlert v-else class="h-4 w-4 text-amber-400" />
+                <ShieldAlert v-else class="h-4 w-4 text-amber-600 dark:text-amber-400" />
                 <span
                   :class="
-                    sqlGuard.allReadOnly ? 'text-emerald-300' : 'text-amber-300'
+                    sqlGuard.allReadOnly
+                      ? 'text-emerald-700 dark:text-emerald-300'
+                      : 'text-amber-700 dark:text-amber-300'
                   "
                 >
                   {{
@@ -262,12 +264,12 @@ function handleSaveCase() {
               <button
                 v-for="(sql, idx) in sqlGuard.safeSqls"
                 :key="idx"
-                class="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-slate-950/70 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-slate-900"
+                class="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-white dark:bg-slate-950/70 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-slate-900"
                 @click="copyText(sql, idx)"
               >
                 <Check
                   v-if="copiedSqlIndex === idx"
-                  class="h-3 w-3 text-emerald-400"
+                  class="h-3 w-3 text-emerald-600 dark:text-emerald-400"
                 />
                 <Copy v-else class="h-3 w-3" />
                 {{
@@ -281,12 +283,12 @@ function handleSaveCase() {
 
           <div
             v-if="!markdownReport && !diagnosing"
-            class="rounded-xl border border-slate-800 bg-slate-900/50 p-8 text-center"
+            class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 p-8 text-center"
           >
-            <p class="text-sm font-medium text-slate-200">
+            <p class="text-sm font-medium text-slate-800 dark:text-slate-200">
               上下文已就绪（源码 + DDL + 脱敏堆栈）
             </p>
-            <p class="mt-1 text-xs text-slate-400">
+            <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
               点击右上角「开始 AI 诊断」，流式生成根因分析、只读核查 SQL
               与现场回复话术。
             </p>
@@ -294,7 +296,7 @@ function handleSaveCase() {
 
           <div
             v-else
-            class="markdown-body rounded-xl border border-slate-800 bg-slate-900/50 p-5"
+            class="markdown-body rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 p-5"
             v-html="renderedHtml"
           />
         </div>
@@ -303,7 +305,7 @@ function handleSaveCase() {
         <div v-else-if="activeTab === 'code'" class="space-y-4">
           <div
             v-if="!context || context.codeSnippets.length === 0"
-            class="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-center text-xs text-slate-400"
+            class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6 text-center text-xs text-slate-500 dark:text-slate-400"
           >
             未在本地工程中匹配到源码文件。请点击右上角「设置」确认已配置正确的本地
             Java 工程路径与业务包前缀。
@@ -312,31 +314,31 @@ function handleSaveCase() {
           <div
             v-for="snippet in context?.codeSnippets ?? []"
             :key="snippet.filePath + snippet.targetLine"
-            class="overflow-hidden rounded-xl border border-slate-800 bg-slate-950"
+            class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
           >
             <div
-              class="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-2 text-xs"
+              class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-2 text-xs"
             >
-              <span class="font-mono font-semibold text-sky-300">
+              <span class="font-mono font-semibold text-sky-700 dark:text-sky-300">
                 {{ snippet.className }} (Line {{ snippet.targetLine }})
               </span>
-              <span class="truncate text-[11px] text-slate-400 max-w-md">
+              <span class="truncate text-[11px] text-slate-500 dark:text-slate-400 max-w-md">
                 {{ snippet.filePath }}
               </span>
             </div>
             <pre
-              class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-200"
+              class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200"
             >{{ snippet.code }}</pre>
 
             <div
               v-if="snippet.mapperXmlSnippet"
-              class="border-t border-slate-800 bg-slate-900/60 p-3.5"
+              class="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5"
             >
-              <p class="mb-2 text-[11px] font-semibold text-amber-300">
+              <p class="mb-2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                 自动关联 MyBatis Mapper XML：{{ snippet.mapperXmlPath }}
               </p>
               <pre
-                class="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-300"
+                class="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-3 font-mono text-[11px] text-slate-700 dark:text-slate-300"
               >{{ snippet.mapperXmlSnippet }}</pre>
             </div>
           </div>
@@ -346,7 +348,7 @@ function handleSaveCase() {
         <div v-else-if="activeTab === 'ddl'" class="space-y-3">
           <div
             v-if="!context || context.ddlMatches.length === 0"
-            class="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-center text-xs text-slate-400"
+            class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6 text-center text-xs text-slate-500 dark:text-slate-400"
           >
             未匹配到相关表结构 DDL。请在「设置」中选择本地 `schema.sql` 文件。
           </div>
@@ -354,15 +356,15 @@ function handleSaveCase() {
           <div
             v-for="ddl in context?.ddlMatches ?? []"
             :key="ddl.tableName"
-            class="overflow-hidden rounded-xl border border-slate-800 bg-slate-950"
+            class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
           >
             <div
-              class="border-b border-slate-800 bg-slate-900 px-4 py-2 font-mono text-xs font-semibold text-violet-300"
+              class="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-2 font-mono text-xs font-semibold text-violet-700 dark:text-violet-300"
             >
               TABLE: {{ ddl.tableName }}
             </div>
             <pre
-              class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-300"
+              class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-300"
             >{{ ddl.ddl }}</pre>
           </div>
         </div>
@@ -370,11 +372,11 @@ function handleSaveCase() {
         <!-- Tab: Sanitized Stack -->
         <div v-else-if="activeTab === 'stack'" class="space-y-3">
           <div class="flex items-center justify-between">
-            <p class="text-xs text-slate-300">
+            <p class="text-xs text-slate-700 dark:text-slate-300">
               默认仅将<strong>脱敏后的堆栈</strong>发送给大模型，保障客户数据安全。
             </p>
             <button
-              class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+              class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
               @click="showSanitizedDetail = !showSanitizedDetail"
             >
               <EyeOff v-if="showSanitizedDetail" class="h-3.5 w-3.5" />
@@ -388,29 +390,29 @@ function handleSaveCase() {
             :class="showSanitizedDetail ? 'grid-cols-2' : 'grid-cols-1'"
           >
             <div
-              class="overflow-hidden rounded-xl border border-emerald-500/30 bg-slate-950"
+              class="overflow-hidden rounded-xl border border-emerald-500/30 bg-white dark:bg-slate-950"
             >
               <div
-                class="border-b border-slate-800 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-300"
+                class="border-b border-slate-200 dark:border-slate-800 bg-emerald-50 dark:bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
               >
                 脱敏后（发往大模型）
               </div>
               <pre
-                class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-200 whitespace-pre-wrap"
+                class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap"
               >{{ context?.sanitized.sanitizedText }}</pre>
             </div>
 
             <div
               v-if="showSanitizedDetail"
-              class="overflow-hidden rounded-xl border border-rose-500/30 bg-slate-950"
+              class="overflow-hidden rounded-xl border border-rose-500/30 bg-white dark:bg-slate-950"
             >
               <div
-                class="border-b border-slate-800 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300"
+                class="border-b border-slate-200 dark:border-slate-800 bg-rose-50 dark:bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300"
               >
                 脱敏前（仅留存本机）
               </div>
               <pre
-                class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-400 whitespace-pre-wrap"
+                class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap"
               >{{ cluster.rawSample }}</pre>
             </div>
           </div>

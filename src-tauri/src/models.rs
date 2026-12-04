@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -10,6 +14,10 @@ pub struct AppConfig {
     pub api_key: String,
     pub model_name: String,
     pub max_clusters: usize,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub custom_prompt: String,
 }
 
 impl Default for AppConfig {
@@ -22,6 +30,8 @@ impl Default for AppConfig {
             api_key: String::new(),
             model_name: "deepseek-chat".to_string(),
             max_clusters: 50,
+            theme: default_theme(),
+            custom_prompt: String::new(),
         }
     }
 }
@@ -174,4 +184,11 @@ pub struct LlmTestResult {
     pub latency_ms: u128,
     pub reply_preview: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmModelsResult {
+    pub endpoint: String,
+    pub models: Vec<String>,
 }

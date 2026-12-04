@@ -5,6 +5,7 @@ import type {
   DemoWorkspaceInfo,
   DiagnosisCase,
   ErrorCluster,
+  LlmModelsResult,
   LlmTestResult,
   LogScanResult,
   PreparedContext,
@@ -56,6 +57,16 @@ export async function prepareDiagnosisContext(
     cluster,
     config,
   });
+}
+
+export async function getDefaultPrompt(): Promise<string> {
+  return invoke<string>("get_default_prompt");
+}
+
+export async function listLlmModels(
+  config: AppConfig
+): Promise<LlmModelsResult> {
+  return invoke<LlmModelsResult>("list_llm_models", { config });
 }
 
 export async function testLlmConnection(

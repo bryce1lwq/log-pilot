@@ -1,3 +1,5 @@
+export type AppTheme = "dark" | "light";
+
 export interface AppConfig {
   projectPath: string;
   ddlPath: string;
@@ -6,6 +8,8 @@ export interface AppConfig {
   apiKey: string;
   modelName: string;
   maxClusters: number;
+  theme: AppTheme;
+  customPrompt: string;
 }
 
 export interface StackFrame {
@@ -118,4 +122,9 @@ export interface LlmTestResult {
   latencyMs: number;
   replyPreview: string;
   message: string;
+}
+
+export interface LlmModelsResult {
+  endpoint: string;
+  models: string[];
 }
