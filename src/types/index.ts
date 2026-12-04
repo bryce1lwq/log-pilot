@@ -143,14 +143,21 @@ export interface LlmModelsResult {
   models: string[];
 }
 
+export interface HighlightSpan {
+  start: number;
+  end: number;
+  colorIndex: number;
+}
+
 export interface LogSearchMatch {
   lineNumber: number;
   content: string;
-  ranges: [number, number][];
+  ranges: HighlightSpan[];
 }
 
 export interface LogSearchResult {
   query: string;
+  terms: string[];
   totalMatches: number;
   matchedLines: number;
   truncated: boolean;
@@ -162,7 +169,7 @@ export interface LogContextLine {
   lineNumber: number;
   content: string;
   isTarget: boolean;
-  ranges: [number, number][];
+  ranges: HighlightSpan[];
 }
 
 export interface LogContextResult {
@@ -173,4 +180,11 @@ export interface LogContextResult {
   hasMoreBefore: boolean;
   hasMoreAfter: boolean;
   lines: LogContextLine[];
+}
+
+export interface ExportLogResult {
+  outputPath: string;
+  exportedLines: number;
+  matchedLines: number;
+  fileSizeBytes: number;
 }

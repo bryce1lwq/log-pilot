@@ -19,6 +19,8 @@ import {
   Layers,
   Sparkles,
   FileSearch,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from "lucide-vue-next";
 import LogDropZone from "./components/LogDropZone.vue";
 import ErrorClusterList from "./components/ErrorClusterList.vue";
@@ -190,6 +192,38 @@ const effectivePackagePrefix = computed(() => {
   );
 });
 
+const SIDEBAR_STORAGE_KEY = "logpilot-sidebar-collapsed";
+const sidebarCollapsed = ref<boolean>(loadSidebarCollapsed());
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  try {
+    window.localStorage.setItem(
+      SIDEBAR_STORAGE_KEY,
+      sidebarCollapsed.value ? "1" : "0"
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    e.preventDefault();
+    toggleSidebar();
+  }
+}
+
 const workspaceMode = ref<"diagnosis" | "search">("diagnosis");
 const currentLogFilePath = ref<string | null>(null);
 const currentRawLogText = ref<string | null>(null);
@@ -296,6 +330,7 @@ async function handleQuickSelectModel(modelName: string) {
 
 onMounted(async () => {
   document.addEventListener("mousedown", handleDocMouseDown);
+  window.addEventListener("keydown", handleGlobalKeydown);
   try {
     const loaded = await loadConfig();
     config.value = {
@@ -347,6 +382,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   document.removeEventListener("mousedown", handleDocMouseDown);
+  window.removeEventListener("keydown", handleGlobalKeydown);
   if (unlistenDragDrop) unlistenDragDrop();
   if (unlistenResize) unlistenResize();
 });
@@ -913,6 +949,7 @@ async function handleDeleteCase(caseId: string) {
     <main class="flex flex-1 overflow-hidden">
       <!-- Left Sidebar: Drop Zone + Clustered Errors -->
       <aside
+        v-show="!sidebarCollapsed"
         class="flex w-96 shrink-0 flex-col gap-3 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-3.5 overflow-hidden"
       >
         <LogDropZone
@@ -933,41 +970,60 @@ async function handleDeleteCase(caseId: string) {
 
       <!-- Right Workspace: Diagnosis Panel & Log Keyword Search -->
       <section
-        class="flex flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-slate-950/60"
+        class="flex flex-1 min-w-0 flex-col overflow-hidden bg-slate-50 dark:bg-slate-950/60"
       >
         <!-- Workspace Mode Switch Bar -->
         <div
           class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 px-4 py-1.5"
         >
-          <div
-            class="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 p-0.5 text-xs"
-          >
+          <div class="flex items-center gap-2">
             <button
               type="button"
-              class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
-              :class="
-                workspaceMode === 'diagnosis'
-                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              :title="
+                sidebarCollapsed
+                  ? `展开左侧栏 (${isMac ? '⌘B' : 'Ctrl+B'})`
+                  : `收起左侧栏 (${isMac ? '⌘B' : 'Ctrl+B'})`
               "
-              @click="workspaceMode = 'diagnosis'"
+              class="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/90 dark:bg-slate-950 px-2 py-1.5 text-xs text-slate-600 dark:text-slate-300 transition hover:border-slate-300 hover:bg-slate-200/80 hover:text-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              @click="toggleSidebar"
             >
-              <Sparkles class="h-3.5 w-3.5" />
-              异常聚类诊断
+              <PanelLeftOpen v-if="sidebarCollapsed" class="h-3.5 w-3.5" />
+              <PanelLeftClose v-else class="h-3.5 w-3.5" />
+              <span class="hidden sm:inline text-[11px]">
+                {{ sidebarCollapsed ? "展开栏" : "收起栏" }}
+              </span>
             </button>
-            <button
-              type="button"
-              class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
-              :class="
-                workspaceMode === 'search'
-                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-              "
-              @click="workspaceMode = 'search'"
+
+            <div
+              class="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 p-0.5 text-xs"
             >
-              <FileSearch class="h-3.5 w-3.5" />
-              日志关键字检索
-            </button>
+              <button
+                type="button"
+                class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
+                :class="
+                  workspaceMode === 'diagnosis'
+                    ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                "
+                @click="workspaceMode = 'diagnosis'"
+              >
+                <Sparkles class="h-3.5 w-3.5" />
+                异常聚类诊断
+              </button>
+              <button
+                type="button"
+                class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
+                :class="
+                  workspaceMode === 'search'
+                    ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                "
+                @click="workspaceMode = 'search'"
+              >
+                <FileSearch class="h-3.5 w-3.5" />
+                日志关键字检索
+              </button>
+            </div>
           </div>
 
           <span
@@ -997,6 +1053,7 @@ async function handleDeleteCase(caseId: string) {
             :raw-text="currentRawLogText"
             :file-name="scanResult?.fileName ?? null"
             @diagnose-snippet="handleDiagnoseSearchSnippet"
+            @toast="showToast"
           />
         </div>
       </section>

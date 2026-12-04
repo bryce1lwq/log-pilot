@@ -9,9 +9,9 @@ mod sanitizer;
 mod store;
 
 use models::{
-    AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, LlmModelsResult, LlmTestResult,
-    LogContextResult, LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent,
-    StreamChunkEvent,
+    AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, ExportLogResult, LlmModelsResult,
+    LlmTestResult, LogContextResult, LogScanResult, LogSearchResult, PreparedContext,
+    ScanProgressEvent, StreamChunkEvent,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -62,6 +62,60 @@ fn parse_pasted_log(
 }
 
 #[tauri::command]
+async fn export_filtered_log(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    query: String,
+    case_sensitive: bool,
+    use_regex: bool,
+    level: Option<String>,
+    exclude_query: Option<String>,
+    time_start: Option<String>,
+    time_end: Option<String>,
+    context_radius: usize,
+    output_path: String,
+) -> Result<ExportLogResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let opts = log_searcher::SearchFilterOptions {
+            case_sensitive,
+            use_regex,
+            level,
+            exclude_query,
+            time_start,
+            time_end,
+            max_results: 2000,
+        };
+        let in_path = file_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        let out_path = PathBuf::from(output_path);
+        log_searcher::export_filtered_log(
+            in_path.as_deref(),
+            raw_text.as_deref(),
+            &query,
+            &opts,
+            context_radius,
+            &out_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("导出日志任务异常终止: {e}"))?
+}
+
+#[tauri::command]
+async fn export_log_snippet(
+    text: String,
+    output_path: String,
+) -> Result<ExportLogResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let out_path = PathBuf::from(output_path);
+        log_searcher::export_text_snippet(&text, &out_path)
+    })
+    .await
+    .map_err(|e| format!("导出日志片段失败: {e}"))?
+}
+
+#[tauri::command]
 async fn prepare_diagnosis_context(
     app: AppHandle,
     cluster: ErrorCluster,
@@ -106,13 +160,26 @@ async fn search_log_keywords(
     case_sensitive: bool,
     use_regex: bool,
     max_results: usize,
+    level: Option<String>,
+    exclude_query: Option<String>,
+    time_start: Option<String>,
+    time_end: Option<String>,
 ) -> Result<LogSearchResult, String> {
     tokio::task::spawn_blocking(move || {
+        let opts = log_searcher::SearchFilterOptions {
+            case_sensitive,
+            use_regex,
+            level,
+            exclude_query,
+            time_start,
+            time_end,
+            max_results,
+        };
         if let Some(path_str) = file_path.filter(|p| !p.trim().is_empty()) {
             let path = PathBuf::from(path_str);
-            log_searcher::search_log_file(&path, &query, case_sensitive, use_regex, max_results)
+            log_searcher::search_log_file(&path, &query, &opts)
         } else if let Some(text) = raw_text {
-            log_searcher::search_raw_text(&text, &query, case_sensitive, use_regex, max_results)
+            log_searcher::search_raw_text(&text, &query, &opts)
         } else {
             Err("请先导入日志文件或粘贴日志内容后再搜索".to_string())
         }
@@ -243,6 +310,8 @@ pub fn run() {
             parse_pasted_log,
             search_log_keywords,
             read_log_context,
+            export_filtered_log,
+            export_log_snippet,
             prepare_diagnosis_context,
             get_default_prompt,
             list_llm_models,

@@ -19,14 +19,75 @@ import {
   FileSearch,
   ArrowUp,
   ArrowDown,
+  Clock,
+  History,
+  GitBranch,
+  Cpu,
+  Filter,
+  RotateCcw,
+  Ban,
+  WrapText,
+  CornerDownRight,
+  Download,
+  Bookmark,
 } from "lucide-vue-next";
-import { readLogContext, searchLogKeywords } from "../api/tauri";
-import type { LogContextResult, LogSearchResult } from "../types";
+import {
+  exportFilteredLog,
+  exportLogSnippet,
+  pickSaveLogPath,
+  readLogContext,
+  searchLogKeywords,
+} from "../api/tauri";
+import type {
+  HighlightSpan,
+  LogContextResult,
+  LogSearchResult,
+} from "../types";
 
 interface TextSegment {
   text: string;
   highlight: boolean;
+  colorIndex: number;
 }
+
+interface SearchHistoryItem {
+  id: string;
+  query: string;
+  caseSensitive: boolean;
+  useRegex: boolean;
+  level: string;
+  excludeQuery: string;
+  timeStart: string;
+  timeEnd: string;
+}
+
+const HISTORY_STORAGE_KEY = "logpilot-search-history-v1";
+const MAX_HISTORY_ITEMS = 10;
+
+const HIGHLIGHT_CLASSES = [
+  "bg-amber-300/90 text-slate-950 dark:bg-amber-400/85 dark:text-slate-950",
+  "bg-emerald-300/90 text-slate-950 dark:bg-emerald-400/85 dark:text-slate-950",
+  "bg-fuchsia-300/90 text-slate-950 dark:bg-fuchsia-400/85 dark:text-slate-950",
+  "bg-sky-300/90 text-slate-950 dark:bg-sky-400/85 dark:text-slate-950",
+  "bg-violet-300/90 text-slate-950 dark:bg-violet-400/85 dark:text-slate-950",
+] as const;
+
+const LEVEL_OPTIONS = [
+  { value: "", label: "全部" },
+  { value: "ERROR", label: "ERROR" },
+  { value: "WARN", label: "WARN" },
+  { value: "INFO", label: "INFO" },
+  { value: "DEBUG", label: "DEBUG" },
+] as const;
+
+const IGNORED_TRACE_VALUES = new Set([
+  "ignored_trace",
+  "n/a",
+  "null",
+  "none",
+  "undefined",
+  "-",
+]);
 
 const props = defineProps<{
   filePath: string | null;
@@ -39,20 +100,42 @@ const emit = defineEmits<{
     e: "diagnose-snippet",
     payload: { snippetText: string; targetLine: number; keyword: string }
   ): void;
+  (e: "toast", message: string): void;
 }>();
 
 const query = ref("");
 const caseSensitive = ref(false);
 const useRegex = ref(false);
+const levelFilter = ref<string>("");
+const excludeQuery = ref("");
+const timeStart = ref("");
+const timeEnd = ref("");
+const goToLineInput = ref("");
+
+const wordWrap = ref(false);
+const historyItems = ref<SearchHistoryItem[]>(loadHistory());
 
 const searching = ref(false);
+const exporting = ref(false);
 const searchError = ref<string | null>(null);
 const searchResult = ref<LogSearchResult | null>(null);
 
 const selectedMatchIdx = ref<number>(-1);
+const inspectedLineNumber = ref<number | null>(null);
+const selectedSelectionText = ref<string>("");
+
+// Line-range selection (click start line + Shift+click end line)
+const rangeStartLine = ref<number | null>(null);
+const rangeEndLine = ref<number | null>(null);
+
+// Bookmarked line numbers for comparison / quick jumping
+const bookmarkedLines = ref<number[]>([]);
+const activeBookmarkCursor = ref<number>(-1);
+
 const contextLoading = ref(false);
 const contextError = ref<string | null>(null);
 const contextResult = ref<LogContextResult | null>(null);
+const currentContextTarget = ref<number | null>(null);
 const beforeLines = ref(30);
 const afterLines = ref(50);
 
@@ -68,16 +151,294 @@ const hasLogSource = computed(
   () => Boolean(props.filePath?.trim()) || Boolean(props.rawText?.length)
 );
 
-const activeMatch = computed(() => {
-  if (
-    !searchResult.value ||
-    selectedMatchIdx.value < 0 ||
-    selectedMatchIdx.value >= searchResult.value.matches.length
-  ) {
+const hasActiveFilters = computed(
+  () =>
+    Boolean(levelFilter.value) ||
+    Boolean(excludeQuery.value.trim()) ||
+    Boolean(timeStart.value.trim()) ||
+    Boolean(timeEnd.value.trim())
+);
+
+const normalizedRange = computed<{ start: number; end: number } | null>(() => {
+  if (rangeStartLine.value === null || rangeEndLine.value === null) return null;
+  const start = Math.min(rangeStartLine.value, rangeEndLine.value);
+  const end = Math.max(rangeStartLine.value, rangeEndLine.value);
+  return { start, end };
+});
+
+const selectedRangeLines = computed(() => {
+  const range = normalizedRange.value;
+  if (!range || !contextResult.value) return [];
+  return contextResult.value.lines.filter(
+    (l) => l.lineNumber >= range.start && l.lineNumber <= range.end
+  );
+});
+
+const sortedBookmarks = computed(() =>
+  [...bookmarkedLines.value].sort((a, b) => a - b)
+);
+
+const bookmarkSet = computed(() => new Set(bookmarkedLines.value));
+
+const showUpperMatchList = computed(
+  () => Boolean(searchResult.value && searchResult.value.matches.length > 0)
+);
+
+// Detect TraceId and Thread Name from the inspected context line (or nearest header line above it)
+const detectedIdentifiers = computed(() => {
+  const result = contextResult.value;
+  if (!result || result.lines.length === 0) {
+    return { traceId: null as string | null, threadName: null as string | null };
+  }
+
+  const focusLineNum = inspectedLineNumber.value ?? result.targetLine;
+  const focusIdx = result.lines.findIndex((l) => l.lineNumber === focusLineNum);
+  if (focusIdx < 0) {
+    return { traceId: null as string | null, threadName: null as string | null };
+  }
+
+  let traceId: string | null = null;
+  let threadName: string | null = null;
+
+  const minIdx = Math.max(0, focusIdx - 6);
+  for (let i = focusIdx; i >= minIdx; i--) {
+    const text = result.lines[i].content;
+    if (!traceId) {
+      traceId = extractTraceId(text);
+    }
+    if (!threadName) {
+      threadName = extractThreadName(text);
+    }
+    if (traceId && threadName) break;
+  }
+
+  return { traceId, threadName };
+});
+
+function highlightClass(colorIndex: number): string {
+  return HIGHLIGHT_CLASSES[colorIndex % HIGHLIGHT_CLASSES.length];
+}
+
+function extractTraceId(line: string): string | null {
+  const match = line.match(
+    /(?:traceId|trace_id|X-Trace-Id|TID)\s*[:=]\s*([A-Za-z0-9._-]{4,80})/i
+  );
+  if (!match) return null;
+  const val = match[1].trim();
+  if (!val || IGNORED_TRACE_VALUES.has(val.toLowerCase())) {
     return null;
   }
-  return searchResult.value.matches[selectedMatchIdx.value];
-});
+  return val;
+}
+
+function extractThreadName(line: string): string | null {
+  const match = line.match(
+    /\[((?:http|https|nio|XNIO|Dubbo|pool|async|task|scheduling|xxl-job|lettuce|redisson|kafka|rocketmq|reactor|ForkJoinPool|Catalina|ajp|grpc|undertow)[^\]\s]{0,60}|[\w-]+-(?:exec|thread|worker|pool)-\d[\w-]{0,30}|main)\]/i
+  );
+  if (!match) return null;
+  return match[1].trim() || null;
+}
+
+function loadHistory(): SearchHistoryItem[] {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, MAX_HISTORY_ITEMS);
+  } catch {
+    return [];
+  }
+}
+
+function persistHistory(items: SearchHistoryItem[]) {
+  try {
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function recordHistory() {
+  const q = query.value.trim();
+  const lvl = levelFilter.value;
+  const ex = excludeQuery.value.trim();
+  const ts = timeStart.value.trim();
+  const te = timeEnd.value.trim();
+  if (!q && !lvl && !ex && !ts && !te) return;
+
+  const signature = `${q}|${caseSensitive.value}|${useRegex.value}|${lvl}|${ex}|${ts}|${te}`;
+  const next: SearchHistoryItem[] = [
+    {
+      id: signature,
+      query: q,
+      caseSensitive: caseSensitive.value,
+      useRegex: useRegex.value,
+      level: lvl,
+      excludeQuery: ex,
+      timeStart: ts,
+      timeEnd: te,
+    },
+    ...historyItems.value.filter((item) => item.id !== signature),
+  ].slice(0, MAX_HISTORY_ITEMS);
+
+  historyItems.value = next;
+  persistHistory(next);
+}
+
+function formatHistoryLabel(item: SearchHistoryItem): string {
+  const parts: string[] = [];
+  if (item.query) parts.push(item.query);
+  if (item.level) parts.push(`[${item.level}]`);
+  if (item.timeStart || item.timeEnd) {
+    parts.push(`${item.timeStart || ".."}~${item.timeEnd || ".."}`);
+  }
+  if (item.excludeQuery) parts.push(`-${item.excludeQuery}`);
+  return parts.join(" ");
+}
+
+function applyHistoryItem(item: SearchHistoryItem) {
+  query.value = item.query;
+  caseSensitive.value = item.caseSensitive;
+  useRegex.value = item.useRegex;
+  levelFilter.value = item.level;
+  excludeQuery.value = item.excludeQuery;
+  timeStart.value = item.timeStart;
+  timeEnd.value = item.timeEnd;
+  handleSearch();
+}
+
+function removeHistoryItem(id: string) {
+  const next = historyItems.value.filter((item) => item.id !== id);
+  historyItems.value = next;
+  persistHistory(next);
+}
+
+function clearHistory() {
+  historyItems.value = [];
+  persistHistory([]);
+}
+
+function resetFilters() {
+  levelFilter.value = "";
+  excludeQuery.value = "";
+  timeStart.value = "";
+  timeEnd.value = "";
+  if (query.value.trim() && hasLogSource.value) {
+    handleSearch();
+  }
+}
+
+function handleSelectLevel(lvl: string) {
+  levelFilter.value = lvl;
+  if (hasLogSource.value && (query.value.trim() || hasActiveFilters.value)) {
+    handleSearch();
+  }
+}
+
+function trackIdentifier(term: string) {
+  query.value = term;
+  useRegex.value = false;
+  caseSensitive.value = false;
+  levelFilter.value = "";
+  excludeQuery.value = "";
+  selectedSelectionText.value = "";
+  handleSearch();
+}
+
+function handleContextMouseUp() {
+  const sel = window.getSelection();
+  const text = sel?.toString().trim() ?? "";
+  if (
+    text.length >= 2 &&
+    text.length <= 100 &&
+    !text.includes("\n") &&
+    !text.includes("\r")
+  ) {
+    selectedSelectionText.value = text;
+  } else {
+    selectedSelectionText.value = "";
+  }
+}
+
+function clearRangeSelection() {
+  rangeStartLine.value = null;
+  rangeEndLine.value = null;
+}
+
+function handleLineClick(lineNumber: number, e: MouseEvent) {
+  if (e.shiftKey) {
+    e.preventDefault();
+    const anchor =
+      rangeStartLine.value ??
+      inspectedLineNumber.value ??
+      contextResult.value?.targetLine ??
+      lineNumber;
+    rangeStartLine.value = anchor;
+    rangeEndLine.value = lineNumber;
+    inspectedLineNumber.value = lineNumber;
+    return;
+  }
+  inspectedLineNumber.value = lineNumber;
+  rangeStartLine.value = lineNumber;
+  rangeEndLine.value = null;
+}
+
+function isLineInSelectedRange(lineNumber: number): boolean {
+  const range = normalizedRange.value;
+  if (!range) return false;
+  return lineNumber >= range.start && lineNumber <= range.end;
+}
+
+function toggleBookmark(lineNumber: number) {
+  if (bookmarkSet.value.has(lineNumber)) {
+    bookmarkedLines.value = bookmarkedLines.value.filter(
+      (ln) => ln !== lineNumber
+    );
+  } else {
+    bookmarkedLines.value = [...bookmarkedLines.value, lineNumber];
+  }
+}
+
+async function jumpToBookmark(delta: number) {
+  const list = sortedBookmarks.value;
+  if (list.length === 0) return;
+  const nextIdx =
+    activeBookmarkCursor.value < 0
+      ? 0
+      : (activeBookmarkCursor.value + delta + list.length) % list.length;
+  activeBookmarkCursor.value = nextIdx;
+  const target = list[nextIdx];
+  await jumpToLineNumber(target);
+}
+
+function clearBookmarks() {
+  bookmarkedLines.value = [];
+  activeBookmarkCursor.value = -1;
+}
+
+async function handleGoToLine() {
+  if (!hasLogSource.value) {
+    searchError.value = "请先在左侧导入日志文件或粘贴日志内容";
+    return;
+  }
+  const parsed = Number.parseInt(goToLineInput.value.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    searchError.value = "请输入有效的正整数行号（例如 65148）";
+    return;
+  }
+  searchError.value = null;
+  await jumpToLineNumber(parsed);
+}
+
+async function jumpToLineNumber(targetLine: number) {
+  currentContextTarget.value = targetLine;
+  inspectedLineNumber.value = targetLine;
+  clearRangeSelection();
+  beforeLines.value = 30;
+  afterLines.value = 50;
+  await loadContext(targetLine, true);
+}
 
 watch(
   () => [props.filePath, props.rawText],
@@ -85,6 +446,11 @@ watch(
     searchResult.value = null;
     searchError.value = null;
     selectedMatchIdx.value = -1;
+    inspectedLineNumber.value = null;
+    currentContextTarget.value = null;
+    selectedSelectionText.value = "";
+    clearRangeSelection();
+    clearBookmarks();
     contextResult.value = null;
     contextError.value = null;
   }
@@ -92,34 +458,46 @@ watch(
 
 function buildSegments(
   content: string,
-  ranges: [number, number][]
+  ranges: HighlightSpan[]
 ): TextSegment[] {
   if (!ranges || ranges.length === 0) {
-    return [{ text: content, highlight: false }];
+    return [{ text: content, highlight: false, colorIndex: 0 }];
   }
   const segments: TextSegment[] = [];
   let cursor = 0;
-  for (const [start, end] of ranges) {
-    const safeStart = Math.max(cursor, Math.min(start, content.length));
-    const safeEnd = Math.max(safeStart, Math.min(end, content.length));
+  for (const span of ranges) {
+    const safeStart = Math.max(cursor, Math.min(span.start, content.length));
+    const safeEnd = Math.max(safeStart, Math.min(span.end, content.length));
     if (safeStart > cursor) {
-      segments.push({ text: content.slice(cursor, safeStart), highlight: false });
+      segments.push({
+        text: content.slice(cursor, safeStart),
+        highlight: false,
+        colorIndex: 0,
+      });
     }
     if (safeEnd > safeStart) {
-      segments.push({ text: content.slice(safeStart, safeEnd), highlight: true });
+      segments.push({
+        text: content.slice(safeStart, safeEnd),
+        highlight: true,
+        colorIndex: span.colorIndex ?? 0,
+      });
     }
     cursor = safeEnd;
   }
   if (cursor < content.length) {
-    segments.push({ text: content.slice(cursor), highlight: false });
+    segments.push({
+      text: content.slice(cursor),
+      highlight: false,
+      colorIndex: 0,
+    });
   }
   return segments;
 }
 
 async function handleSearch() {
   const q = query.value;
-  if (!q.trim()) {
-    searchError.value = "请输入要查询的关键字";
+  if (!q.trim() && !hasActiveFilters.value) {
+    searchError.value = "请输入搜索关键字，或选择日志级别/时间范围进行筛选";
     return;
   }
   if (!hasLogSource.value) {
@@ -130,6 +508,8 @@ async function handleSearch() {
   searching.value = true;
   searchError.value = null;
   contextError.value = null;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
 
   try {
     const res = await searchLogKeywords({
@@ -139,18 +519,27 @@ async function handleSearch() {
       caseSensitive: caseSensitive.value,
       useRegex: useRegex.value,
       maxResults: 500,
+      level: levelFilter.value || null,
+      excludeQuery: excludeQuery.value.trim() || null,
+      timeStart: timeStart.value.trim() || null,
+      timeEnd: timeEnd.value.trim() || null,
     });
+    recordHistory();
     searchResult.value = res;
     if (res.matches.length > 0) {
       await selectMatch(0);
     } else {
       selectedMatchIdx.value = -1;
+      inspectedLineNumber.value = null;
+      currentContextTarget.value = null;
       contextResult.value = null;
     }
   } catch (err) {
     searchError.value = String(err);
     searchResult.value = null;
     selectedMatchIdx.value = -1;
+    inspectedLineNumber.value = null;
+    currentContextTarget.value = null;
     contextResult.value = null;
   } finally {
     searching.value = false;
@@ -161,6 +550,11 @@ async function selectMatch(idx: number) {
   if (!searchResult.value) return;
   if (idx < 0 || idx >= searchResult.value.matches.length) return;
   selectedMatchIdx.value = idx;
+  const targetLine = searchResult.value.matches[idx].lineNumber;
+  currentContextTarget.value = targetLine;
+  inspectedLineNumber.value = targetLine;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
   beforeLines.value = 30;
   afterLines.value = 50;
 
@@ -170,7 +564,7 @@ async function selectMatch(idx: number) {
     row?.scrollIntoView({ block: "nearest" });
   });
 
-  await loadContext(searchResult.value.matches[idx].lineNumber, true);
+  await loadContext(targetLine, true);
 }
 
 async function loadContext(targetLine: number, scrollToTarget: boolean) {
@@ -206,15 +600,17 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
 }
 
 async function loadMoreBefore() {
-  if (!activeMatch.value) return;
+  const target = currentContextTarget.value ?? contextResult.value?.targetLine;
+  if (!target) return;
   beforeLines.value += 60;
-  await loadContext(activeMatch.value.lineNumber, false);
+  await loadContext(target, false);
 }
 
 async function loadMoreAfter() {
-  if (!activeMatch.value) return;
+  const target = currentContextTarget.value ?? contextResult.value?.targetLine;
+  if (!target) return;
   afterLines.value += 60;
-  await loadContext(activeMatch.value.lineNumber, false);
+  await loadContext(target, false);
 }
 
 function stepMatch(delta: number) {
@@ -237,9 +633,17 @@ function handleListKeydown(e: KeyboardEvent) {
   }
 }
 
+function getEffectiveSnippetLines() {
+  if (selectedRangeLines.value.length > 0) {
+    return selectedRangeLines.value;
+  }
+  return contextResult.value?.lines ?? [];
+}
+
 async function handleCopyContext() {
-  if (!contextResult.value || contextResult.value.lines.length === 0) return;
-  const text = contextResult.value.lines.map((l) => l.content).join("\n");
+  const lines = getEffectiveSnippetLines();
+  if (lines.length === 0) return;
+  const text = lines.map((l) => l.content).join("\n");
   try {
     await navigator.clipboard.writeText(text);
     copiedContext.value = true;
@@ -252,15 +656,83 @@ async function handleCopyContext() {
 }
 
 function handleDiagnoseContext() {
-  if (!contextResult.value || contextResult.value.lines.length === 0) return;
-  const snippetText = contextResult.value.lines
-    .map((l) => l.content)
-    .join("\n");
+  const lines = getEffectiveSnippetLines();
+  if (lines.length === 0 || !contextResult.value) return;
+  const snippetText = lines.map((l) => l.content).join("\n");
+  const targetLine = normalizedRange.value
+    ? normalizedRange.value.start
+    : contextResult.value.targetLine;
   emit("diagnose-snippet", {
     snippetText,
-    targetLine: contextResult.value.targetLine,
-    keyword: searchResult.value?.query ?? query.value,
+    targetLine,
+    keyword:
+      searchResult.value?.query ||
+      levelFilter.value ||
+      `L${targetLine}`,
   });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+async function handleExportMatches() {
+  if (!searchResult.value || searchResult.value.matchedLines === 0) return;
+  const baseName = (props.fileName || "log").replace(/\.[^.]+$/, "");
+  const outputPath = await pickSaveLogPath(`${baseName}-filtered.log`);
+  if (!outputPath) return;
+
+  exporting.value = true;
+  try {
+    const res = await exportFilteredLog({
+      filePath: props.filePath,
+      rawText: props.rawText,
+      query: searchResult.value.query,
+      caseSensitive: caseSensitive.value,
+      useRegex: useRegex.value,
+      level: levelFilter.value || null,
+      excludeQuery: excludeQuery.value.trim() || null,
+      timeStart: timeStart.value.trim() || null,
+      timeEnd: timeEnd.value.trim() || null,
+      contextRadius: 5,
+      outputPath,
+    });
+    emit(
+      "toast",
+      `已导出 ${res.exportedLines} 行精简日志（${formatBytes(res.fileSizeBytes)}）`
+    );
+  } catch (err) {
+    emit("toast", `导出失败：${String(err)}`);
+  } finally {
+    exporting.value = false;
+  }
+}
+
+async function handleExportContextSnippet() {
+  const lines = getEffectiveSnippetLines();
+  if (lines.length === 0) return;
+  const baseName = (props.fileName || "log").replace(/\.[^.]+$/, "");
+  const suffix = normalizedRange.value
+    ? `L${normalizedRange.value.start}-L${normalizedRange.value.end}`
+    : `L${contextResult.value?.targetLine ?? 1}`;
+  const outputPath = await pickSaveLogPath(`${baseName}-${suffix}.log`);
+  if (!outputPath) return;
+
+  exporting.value = true;
+  try {
+    const text = lines.map((l) => `[L${l.lineNumber}] ${l.content}`).join("\n");
+    const res = await exportLogSnippet(text, outputPath);
+    emit(
+      "toast",
+      `已导出 ${res.exportedLines} 行日志片段（${formatBytes(res.fileSizeBytes)}）`
+    );
+  } catch (err) {
+    emit("toast", `导出片段失败：${String(err)}`);
+  } finally {
+    exporting.value = false;
+  }
 }
 
 function startDragSplit(e: MouseEvent) {
@@ -294,8 +766,9 @@ onBeforeUnmount(() => {
   <div class="flex h-full flex-col overflow-hidden">
     <!-- Top Search Toolbar -->
     <div
-      class="shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-4 py-3 space-y-2"
+      class="shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-4 py-2.5 space-y-2"
     >
+      <!-- Row 1: Main Keyword Input & Search Button -->
       <div class="flex flex-wrap items-center gap-2">
         <div
           class="flex flex-1 min-w-[240px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 focus-within:border-sky-500 focus-within:ring-1 focus-within:ring-sky-500/30"
@@ -304,7 +777,7 @@ onBeforeUnmount(() => {
           <input
             v-model="query"
             type="text"
-            placeholder="输入关键字、业务单号、TraceId 或正则表达式，回车立即检索百 MB 大日志..."
+            placeholder="输入关键字（支持 | 分隔多词分色高亮，如 595628126|ERROR）、TraceId 或正则..."
             class="w-full min-w-0 bg-transparent text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
             @keydown.enter="handleSearch"
           />
@@ -356,11 +829,149 @@ onBeforeUnmount(() => {
           <Search v-else class="h-3.5 w-3.5" />
           {{ searching ? "检索中..." : "查找全部" }}
         </button>
+
+        <!-- Go to Line Input -->
+        <div
+          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1"
+        >
+          <input
+            v-model="goToLineInput"
+            type="text"
+            inputmode="numeric"
+            placeholder="跳行号"
+            class="w-16 bg-transparent font-mono text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
+            @keydown.enter="handleGoToLine"
+          />
+          <button
+            type="button"
+            title="跳转到指定行号"
+            :disabled="!hasLogSource"
+            class="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-sky-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300 disabled:opacity-40"
+            @click="handleGoToLine"
+          >
+            <CornerDownRight class="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
-      <!-- Status / Stats Strip -->
+      <!-- Row 2: Combo Filters (Level + Exclude + Time Range) -->
+      <div class="flex flex-wrap items-center gap-2 text-[11px]">
+        <div
+          class="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950 p-0.5"
+        >
+          <Filter class="mx-1.5 h-3 w-3 text-slate-400 dark:text-slate-500" />
+          <button
+            v-for="opt in LEVEL_OPTIONS"
+            :key="opt.value || 'ALL'"
+            type="button"
+            class="rounded-md px-2 py-0.5 font-medium transition"
+            :class="
+              levelFilter === opt.value
+                ? opt.value === 'ERROR'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : opt.value === 'WARN'
+                    ? 'bg-amber-500 text-white shadow-sm'
+                    : 'bg-sky-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            "
+            @click="handleSelectLevel(opt.value)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+
+        <div
+          class="flex min-w-[150px] flex-1 max-w-[230px] items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 focus-within:border-sky-500"
+        >
+          <Ban class="h-3 w-3 shrink-0 text-slate-400 dark:text-slate-500" />
+          <input
+            v-model="excludeQuery"
+            type="text"
+            placeholder="排除词（逗号分隔，如 heartbeat）"
+            class="w-full min-w-0 bg-transparent text-[11px] text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
+            @keydown.enter="handleSearch"
+          />
+        </div>
+
+        <div
+          class="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1"
+        >
+          <Clock class="h-3 w-3 shrink-0 text-slate-400 dark:text-slate-500" />
+          <input
+            v-model="timeStart"
+            type="text"
+            placeholder="起 10:30"
+            class="w-[70px] bg-transparent font-mono text-[11px] text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
+            @keydown.enter="handleSearch"
+          />
+          <span class="text-slate-400">~</span>
+          <input
+            v-model="timeEnd"
+            type="text"
+            placeholder="止 10:40"
+            class="w-[70px] bg-transparent font-mono text-[11px] text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
+            @keydown.enter="handleSearch"
+          />
+        </div>
+
+        <button
+          v-if="hasActiveFilters"
+          type="button"
+          class="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          @click="resetFilters"
+        >
+          <RotateCcw class="h-3 w-3" />
+          重置筛选
+        </button>
+      </div>
+
+      <!-- Row 3: Search History Pills -->
+      <div
+        v-if="historyItems.length > 0"
+        class="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]"
+      >
+        <span
+          class="flex shrink-0 items-center gap-1 text-slate-400 dark:text-slate-500"
+        >
+          <History class="h-3 w-3" />
+          历史：
+        </span>
+        <div
+          v-for="item in historyItems"
+          :key="item.id"
+          class="group flex shrink-0 items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700/80 bg-slate-100/80 dark:bg-slate-800/80 pl-2.5 pr-1 py-0.5 text-slate-700 dark:text-slate-300 hover:border-sky-500/50 hover:bg-sky-50 dark:hover:bg-sky-500/10"
+        >
+          <button
+            type="button"
+            class="max-w-[180px] truncate text-left"
+            :title="formatHistoryLabel(item)"
+            @click="applyHistoryItem(item)"
+          >
+            {{ formatHistoryLabel(item) }}
+          </button>
+          <button
+            type="button"
+            title="删除此条记录"
+            class="rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+            @click.stop="removeHistoryItem(item.id)"
+          >
+            <X class="h-2.5 w-2.5" />
+          </button>
+        </div>
+        <button
+          type="button"
+          class="ml-auto shrink-0 text-[10px] text-slate-400 hover:text-rose-600 dark:text-slate-500 dark:hover:text-rose-400"
+          @click="clearHistory"
+        >
+          清空
+        </button>
+      </div>
+
+      <!-- Row 4: Status / Multi-Color Legend / Export / Step Controls -->
       <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div class="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
+        <div
+          class="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400"
+        >
           <span v-if="!hasLogSource">
             请先在左侧选择日志文件、粘贴堆栈或点击「一键演示样例」
           </span>
@@ -379,23 +990,55 @@ onBeforeUnmount(() => {
               v-if="searchResult.truncated"
               class="ml-1.5 rounded bg-amber-100 dark:bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
-              仅展示前 {{ searchResult.matches.length }} 行
+              列表展示前 {{ searchResult.matches.length }} 行
             </span>
+          </span>
+          <span v-else-if="contextResult">
+            已直达
+            <span class="font-mono text-slate-700 dark:text-slate-200"
+              >第 {{ contextResult.targetLine }} 行</span
+            >
           </span>
           <span v-else>
             当前日志源：
             <span class="font-mono text-slate-700 dark:text-slate-200">{{
               fileName || "粘贴日志文本"
             }}</span>
-            · 支持百 MB 大文件流式检索
+            · 支持 <code class="font-mono">|</code> 多词分色高亮与行号直达
           </span>
+
+          <!-- Multi-term Color Legend -->
+          <div
+            v-if="searchResult && searchResult.terms.length > 1"
+            class="flex flex-wrap items-center gap-1"
+          >
+            <span
+              v-for="(term, tIdx) in searchResult.terms"
+              :key="`${term}-${tIdx}`"
+              class="rounded px-1.5 py-0.5 font-mono text-[10px] font-medium"
+              :class="highlightClass(tIdx)"
+            >
+              {{ term }}
+            </span>
+          </div>
         </div>
 
         <div
           v-if="searchResult && searchResult.matches.length > 0"
           class="flex items-center gap-1.5"
         >
-          <span class="font-mono text-slate-500">
+          <button
+            type="button"
+            :disabled="exporting"
+            title="导出全部命中行（含前后各 5 行上下文）为精简 .log 文件"
+            class="flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50"
+            @click="handleExportMatches"
+          >
+            <Download class="h-3 w-3" />
+            {{ exporting ? "导出中..." : "导出精简日志" }}
+          </button>
+
+          <span class="ml-1 font-mono text-slate-500">
             {{ selectedMatchIdx + 1 }} / {{ searchResult.matches.length }}
           </span>
           <button
@@ -426,141 +1069,278 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Empty State -->
+    <!-- Empty State (no search result AND no direct Go-to-Line context) -->
     <div
-      v-if="!searchResult"
+      v-if="!searchResult && !contextResult"
       class="flex flex-1 flex-col items-center justify-center p-8 text-center text-slate-500"
     >
       <FileSearch class="mb-3 h-10 w-10 text-slate-300 dark:text-slate-700" />
       <p class="text-sm font-medium text-slate-700 dark:text-slate-300">
-        大日志关键字全文检索与上下文联动
+        大日志关键字全文检索与链路追踪
       </p>
-      <p class="mt-1.5 max-w-md text-xs text-slate-500">
-        在上方输入业务报错文案、单据号、TraceId 或正则并回车。上半区展示全部命中行，点击任意一行即可在下半区展开完整前后文堆栈，并支持一键送入 AI 诊断。
+      <p class="mt-1.5 max-w-lg text-xs text-slate-500 leading-relaxed">
+        支持 <code class="font-mono">|</code> 多关键字分色高亮（如 <code class="font-mono">595628126|ERROR</code>）、级别/排除词/时间段过滤，也可直接在右上角输入行号跳转。在下方上下文中支持 <code class="font-mono">Shift+点击行号</code> 精准框选片段、书签对比、自动换行与一键导出精简日志。
       </p>
     </div>
 
-    <!-- No Matches -->
+    <!-- No Matches (only when searched with 0 matches and no context loaded) -->
     <div
-      v-else-if="searchResult.matches.length === 0"
+      v-else-if="searchResult && searchResult.matches.length === 0 && !contextResult"
       class="flex flex-1 flex-col items-center justify-center p-8 text-center text-xs text-slate-500"
     >
       <p class="text-sm font-medium text-slate-700 dark:text-slate-300">
-        未找到包含「{{ searchResult.query }}」的日志行
+        未找到符合当前条件的日志行
       </p>
-      <p class="mt-1">可尝试关闭大小写敏感、缩短关键字或切换正则表达式</p>
+      <p class="mt-1">可尝试放宽日志级别/时间范围、减少排除词或关闭大小写敏感</p>
     </div>
 
-    <!-- Split View: Top Matches + Bottom Context Viewer -->
+    <!-- Main Split / Context Workspace -->
     <div
       v-else
       ref="splitContainerRef"
       class="flex flex-1 flex-col overflow-hidden"
       :class="draggingSplit ? 'select-none' : ''"
     >
-      <!-- Upper Pane: Matched Lines List -->
-      <div
-        ref="matchListRef"
-        tabindex="0"
-        :style="{ height: `${splitPercent}%` }"
-        class="shrink-0 overflow-auto bg-white dark:bg-slate-950 focus:outline-none"
-        @keydown="handleListKeydown"
-      >
-        <div class="min-w-max divide-y divide-slate-100 dark:divide-slate-900">
-          <div
-            v-for="(item, idx) in searchResult.matches"
-            :key="item.lineNumber"
-            :data-match-idx="idx"
-            role="button"
-            class="flex cursor-pointer items-baseline gap-2 px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
-            :class="
-              idx === selectedMatchIdx
-                ? 'bg-sky-100/90 text-slate-950 dark:bg-sky-500/20 dark:text-slate-100'
-                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-900'
-            "
-            @click="selectMatch(idx)"
-          >
-            <span
-              class="w-20 shrink-0 select-none text-right font-semibold"
+      <!-- Upper Pane: Matched Lines List (shown when search has matches) -->
+      <template v-if="showUpperMatchList && searchResult">
+        <div
+          ref="matchListRef"
+          tabindex="0"
+          :style="{ height: `${splitPercent}%` }"
+          class="shrink-0 overflow-auto bg-white dark:bg-slate-950 focus:outline-none"
+          @keydown="handleListKeydown"
+        >
+          <div class="min-w-max divide-y divide-slate-100 dark:divide-slate-900">
+            <div
+              v-for="(item, idx) in searchResult.matches"
+              :key="item.lineNumber"
+              :data-match-idx="idx"
+              role="button"
+              class="flex cursor-pointer items-baseline gap-2 px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
               :class="
                 idx === selectedMatchIdx
-                  ? 'text-sky-700 dark:text-sky-300'
-                  : 'text-slate-400 dark:text-slate-500'
+                  ? 'bg-sky-100/90 text-slate-950 dark:bg-sky-500/20 dark:text-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-900'
               "
+              @click="selectMatch(idx)"
             >
-              Line {{ item.lineNumber }}:
-            </span>
-            <span>
-              <template
-                v-for="(seg, sIdx) in buildSegments(item.content, item.ranges)"
-                :key="sIdx"
+              <span
+                class="w-20 shrink-0 select-none text-right font-semibold"
+                :class="
+                  idx === selectedMatchIdx
+                    ? 'text-sky-700 dark:text-sky-300'
+                    : 'text-slate-400 dark:text-slate-500'
+                "
               >
-                <mark
-                  v-if="seg.highlight"
-                  class="rounded-sm bg-amber-300/90 px-0.5 text-slate-950 dark:bg-amber-400/85 dark:text-slate-950"
-                  >{{ seg.text }}</mark
+                Line {{ item.lineNumber }}:
+              </span>
+              <span>
+                <template
+                  v-for="(seg, sIdx) in buildSegments(item.content, item.ranges)"
+                  :key="sIdx"
                 >
-                <template v-else>{{ seg.text }}</template>
-              </template>
-            </span>
+                  <mark
+                    v-if="seg.highlight"
+                    class="rounded-sm px-0.5 font-medium"
+                    :class="highlightClass(seg.colorIndex)"
+                    >{{ seg.text }}</mark
+                  >
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <!-- Resizable Horizontal Split Divider -->
-      <div
-        title="上下拖拽调整区域高度"
-        class="group flex h-2 shrink-0 cursor-row-resize items-center justify-center border-y border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 hover:bg-sky-500/20"
-        @mousedown="startDragSplit"
-      >
+        <!-- Resizable Horizontal Split Divider -->
         <div
-          class="h-0.5 w-12 rounded-full bg-slate-300 dark:bg-slate-700 group-hover:bg-sky-500"
-        />
-      </div>
+          title="上下拖拽调整区域高度"
+          class="group flex h-2 shrink-0 cursor-row-resize items-center justify-center border-y border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 hover:bg-sky-500/20"
+          @mousedown="startDragSplit"
+        >
+          <div
+            class="h-0.5 w-12 rounded-full bg-slate-300 dark:bg-slate-700 group-hover:bg-sky-500"
+          />
+        </div>
+      </template>
 
       <!-- Lower Pane: Line-Numbered Log Context Viewer -->
       <div class="flex flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-slate-950">
-        <!-- Context Toolbar -->
+        <!-- Context Toolbar + Trace/Thread + Range Selection + Bookmarks + Wrap -->
         <div
-          class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-4 py-2 text-[11px]"
+          class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2 text-[11px]"
         >
-          <div class="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+          <div class="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-300">
             <span v-if="contextResult" class="font-mono">
-              上下文：第 {{ contextResult.startLine }} ~
-              {{ contextResult.endLine }} 行
-              <span class="ml-1.5 text-rose-600 dark:text-rose-400 font-semibold">
-                (定位第 {{ contextResult.targetLine }} 行)
+              L{{ contextResult.startLine }}~{{ contextResult.endLine }}
+              <span class="ml-1 text-rose-600 dark:text-rose-400 font-semibold">
+                (定位 L{{ contextResult.targetLine }})
               </span>
             </span>
             <Loader2
               v-if="contextLoading"
               class="h-3.5 w-3.5 animate-spin text-sky-500"
             />
+
+            <!-- Selected Range Indicator -->
+            <span
+              v-if="normalizedRange"
+              class="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-50 dark:bg-sky-500/15 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-200"
+            >
+              已框选 L{{ normalizedRange.start }}~L{{ normalizedRange.end }}（{{
+                selectedRangeLines.length
+              }}
+              行）
+              <button
+                type="button"
+                title="取消行范围框选"
+                class="rounded hover:bg-sky-200/70 dark:hover:bg-sky-500/30"
+                @click="clearRangeSelection"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+
+            <!-- Auto-Detected TraceId Tracking Button -->
+            <button
+              v-if="detectedIdentifiers.traceId"
+              type="button"
+              :title="`按 TraceId 串联完整请求链路：${detectedIdentifiers.traceId}`"
+              class="flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-50 dark:bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-500/20"
+              @click="trackIdentifier(detectedIdentifiers.traceId)"
+            >
+              <GitBranch class="h-3 w-3 shrink-0" />
+              <span class="max-w-[140px] truncate">
+                追踪 TraceId: {{ detectedIdentifiers.traceId }}
+              </span>
+            </button>
+
+            <!-- Auto-Detected Thread Tracking Button -->
+            <button
+              v-if="detectedIdentifiers.threadName"
+              type="button"
+              :title="`按线程名串联上下文日志：${detectedIdentifiers.threadName}`"
+              class="flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20"
+              @click="trackIdentifier(detectedIdentifiers.threadName)"
+            >
+              <Cpu class="h-3 w-3 shrink-0" />
+              <span class="max-w-[140px] truncate">
+                追踪线程: {{ detectedIdentifiers.threadName }}
+              </span>
+            </button>
+
+            <!-- Quick Search for Selected Text -->
+            <button
+              v-if="selectedSelectionText"
+              type="button"
+              class="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20"
+              @click="trackIdentifier(selectedSelectionText)"
+            >
+              <Search class="h-3 w-3 shrink-0" />
+              <span class="max-w-[140px] truncate">
+                搜选中: {{ selectedSelectionText }}
+              </span>
+            </button>
+
+            <!-- Bookmark Navigation Pill -->
+            <div
+              v-if="sortedBookmarks.length > 0"
+              class="inline-flex items-center gap-0.5 rounded-md border border-amber-500/35 bg-amber-50 dark:bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300"
+            >
+              <Bookmark class="h-3 w-3 fill-current" />
+              <span class="font-mono text-[10px]">{{
+                sortedBookmarks.length
+              }}</span>
+              <button
+                type="button"
+                title="上一个书签"
+                class="rounded p-0.5 hover:bg-amber-200/70 dark:hover:bg-amber-500/20"
+                @click="jumpToBookmark(-1)"
+              >
+                <ChevronUp class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                title="下一个书签"
+                class="rounded p-0.5 hover:bg-amber-200/70 dark:hover:bg-amber-500/20"
+                @click="jumpToBookmark(1)"
+              >
+                <ChevronDown class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                title="清空全部书签"
+                class="rounded p-0.5 hover:bg-amber-200/70 dark:hover:bg-amber-500/20"
+                @click="clearBookmarks"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </div>
           </div>
 
           <div
             v-if="contextResult && contextResult.lines.length > 0"
-            class="flex items-center gap-2"
+            class="flex flex-wrap items-center gap-1.5"
           >
+            <span
+              v-if="!normalizedRange"
+              class="hidden xl:inline text-[10px] text-slate-400 dark:text-slate-500 mr-1"
+            >
+              Shift+点行号可框选精准区间
+            </span>
+
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+              :title="wordWrap ? '关闭自动换行' : '开启自动换行（适合长 JSON / SQL）'"
+              class="flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition"
+              :class="
+                wordWrap
+                  ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
+                  : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+              "
+              @click="wordWrap = !wordWrap"
+            >
+              <WrapText class="h-3 w-3" />
+              换行
+            </button>
+
+            <button
+              type="button"
+              :disabled="exporting"
+              class="flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50"
+              @click="handleExportContextSnippet"
+            >
+              <Download class="h-3 w-3" />
+              {{ normalizedRange ? "导出选中" : "导出片段" }}
+            </button>
+
+            <button
+              type="button"
+              class="flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
               @click="handleCopyContext"
             >
-              <Check
-                v-if="copiedContext"
-                class="h-3 w-3 text-emerald-500"
-              />
+              <Check v-if="copiedContext" class="h-3 w-3 text-emerald-500" />
               <Copy v-else class="h-3 w-3" />
-              {{ copiedContext ? "已复制" : "复制上下文" }}
+              {{
+                copiedContext
+                  ? "已复制"
+                  : normalizedRange
+                    ? `复制选中 (${selectedRangeLines.length})`
+                    : "复制"
+              }}
             </button>
+
             <button
               type="button"
               class="flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
               @click="handleDiagnoseContext"
             >
               <Sparkles class="h-3 w-3" />
-              送入 AI 诊断
+              {{
+                normalizedRange
+                  ? `选中 ${selectedRangeLines.length} 行送入 AI`
+                  : "送入 AI 诊断"
+              }}
             </button>
           </div>
         </div>
@@ -577,6 +1357,7 @@ onBeforeUnmount(() => {
           v-else-if="contextResult"
           ref="contextScrollRef"
           class="flex-1 overflow-auto font-mono text-[11px] leading-5"
+          @mouseup="handleContextMouseUp"
         >
           <div
             v-if="contextResult.hasMoreBefore"
@@ -593,36 +1374,74 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div class="min-w-max py-1">
+          <div class="py-1" :class="wordWrap ? 'w-full' : 'min-w-max'">
             <div
               v-for="line in contextResult.lines"
               :key="line.lineNumber"
               :data-target-line="line.isTarget ? 'true' : undefined"
-              class="flex items-baseline whitespace-pre px-2 py-0.5"
-              :class="
-                line.isTarget
-                  ? 'border-l-2 border-rose-500 bg-rose-500/15 text-slate-950 dark:bg-rose-500/20 dark:text-white'
-                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/40 dark:hover:bg-slate-900/70'
-              "
+              class="group flex items-start px-2 py-0.5 cursor-pointer"
+              :class="[
+                wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre',
+                isLineInSelectedRange(line.lineNumber)
+                  ? 'border-l-2 border-sky-500 bg-sky-500/15 text-slate-950 dark:bg-sky-500/20 dark:text-white'
+                  : line.isTarget
+                    ? 'border-l-2 border-rose-500 bg-rose-500/15 text-slate-950 dark:bg-rose-500/20 dark:text-white'
+                    : bookmarkSet.has(line.lineNumber)
+                      ? 'border-l-2 border-amber-500 bg-amber-500/10 text-slate-950 dark:bg-amber-500/15 dark:text-slate-100'
+                      : inspectedLineNumber === line.lineNumber
+                        ? 'border-l-2 border-slate-400 bg-slate-200/50 text-slate-950 dark:border-slate-500 dark:bg-slate-800/70 dark:text-slate-100'
+                        : 'border-l-2 border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-200/40 dark:hover:bg-slate-900/70',
+              ]"
+              @click="handleLineClick(line.lineNumber, $event)"
             >
+              <!-- Bookmark Toggle Gutter -->
+              <button
+                type="button"
+                :title="
+                  bookmarkSet.has(line.lineNumber)
+                    ? '取消书签标记'
+                    : '添加书签标记（方便多行对比跳转）'
+                "
+                class="mr-1 mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded transition"
+                :class="
+                  bookmarkSet.has(line.lineNumber)
+                    ? 'text-amber-500 dark:text-amber-400 opacity-100'
+                    : 'text-slate-400 opacity-0 group-hover:opacity-100 hover:text-amber-500'
+                "
+                @click.stop="toggleBookmark(line.lineNumber)"
+              >
+                <Bookmark
+                  class="h-3 w-3"
+                  :class="bookmarkSet.has(line.lineNumber) ? 'fill-current' : ''"
+                />
+              </button>
+
+              <!-- Line Number Gutter -->
               <span
                 class="mr-3 w-14 shrink-0 select-none border-r border-slate-200 dark:border-slate-800 pr-2.5 text-right"
                 :class="
-                  line.isTarget
-                    ? 'font-bold text-rose-600 dark:text-rose-400'
-                    : 'text-slate-400 dark:text-slate-600'
+                  isLineInSelectedRange(line.lineNumber)
+                    ? 'font-bold text-sky-600 dark:text-sky-400'
+                    : line.isTarget
+                      ? 'font-bold text-rose-600 dark:text-rose-400'
+                      : bookmarkSet.has(line.lineNumber)
+                        ? 'font-semibold text-amber-600 dark:text-amber-400'
+                        : 'text-slate-400 dark:text-slate-600'
                 "
               >
                 {{ line.lineNumber }}
               </span>
-              <span class="select-text">
+
+              <!-- Line Content -->
+              <span class="min-w-0 flex-1 select-text">
                 <template
                   v-for="(seg, sIdx) in buildSegments(line.content, line.ranges)"
                   :key="sIdx"
                 >
                   <mark
                     v-if="seg.highlight"
-                    class="rounded-sm bg-amber-300/90 px-0.5 text-slate-950 dark:bg-amber-400/85 dark:text-slate-950"
+                    class="rounded-sm px-0.5 font-medium"
+                    :class="highlightClass(seg.colorIndex)"
                     >{{ seg.text }}</mark
                   >
                   <template v-else>{{ seg.text }}</template>

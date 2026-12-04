@@ -257,16 +257,25 @@ pub struct LlmModelsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HighlightSpan {
+    pub start: usize,
+    pub end: usize,
+    pub color_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogSearchMatch {
     pub line_number: usize,
     pub content: String,
-    pub ranges: Vec<(usize, usize)>,
+    pub ranges: Vec<HighlightSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogSearchResult {
     pub query: String,
+    pub terms: Vec<String>,
     pub total_matches: usize,
     pub matched_lines: usize,
     pub truncated: bool,
@@ -280,7 +289,7 @@ pub struct LogContextLine {
     pub line_number: usize,
     pub content: String,
     pub is_target: bool,
-    pub ranges: Vec<(usize, usize)>,
+    pub ranges: Vec<HighlightSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,4 +302,13 @@ pub struct LogContextResult {
     pub has_more_before: bool,
     pub has_more_after: bool,
     pub lines: Vec<LogContextLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportLogResult {
+    pub output_path: String,
+    pub exported_lines: usize,
+    pub matched_lines: usize,
+    pub file_size_bytes: u64,
 }

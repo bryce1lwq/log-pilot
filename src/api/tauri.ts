@@ -1,10 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
   DemoWorkspaceInfo,
   DiagnosisCase,
   ErrorCluster,
+  ExportLogResult,
   LlmModelsResult,
   LlmTestResult,
   LogContextResult,
@@ -58,6 +59,10 @@ export async function searchLogKeywords(params: {
   caseSensitive: boolean;
   useRegex: boolean;
   maxResults?: number;
+  level?: string | null;
+  excludeQuery?: string | null;
+  timeStart?: string | null;
+  timeEnd?: string | null;
 }): Promise<LogSearchResult> {
   return invoke<LogSearchResult>("search_log_keywords", {
     filePath: params.filePath ?? null,
@@ -66,6 +71,10 @@ export async function searchLogKeywords(params: {
     caseSensitive: params.caseSensitive,
     useRegex: params.useRegex,
     maxResults: params.maxResults ?? 500,
+    level: params.level || null,
+    excludeQuery: params.excludeQuery || null,
+    timeStart: params.timeStart || null,
+    timeEnd: params.timeEnd || null,
   });
 }
 
@@ -88,6 +97,58 @@ export async function readLogContext(params: {
     query: params.query ?? null,
     caseSensitive: params.caseSensitive,
     useRegex: params.useRegex,
+  });
+}
+
+export async function pickSaveLogPath(
+  defaultFileName: string
+): Promise<string | null> {
+  const selected = await save({
+    title: "导出精简日志",
+    defaultPath: defaultFileName,
+    filters: [
+      { name: "日志文件", extensions: ["log", "txt"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function exportFilteredLog(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  query: string;
+  caseSensitive: boolean;
+  useRegex: boolean;
+  level?: string | null;
+  excludeQuery?: string | null;
+  timeStart?: string | null;
+  timeEnd?: string | null;
+  contextRadius: number;
+  outputPath: string;
+}): Promise<ExportLogResult> {
+  return invoke<ExportLogResult>("export_filtered_log", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    query: params.query,
+    caseSensitive: params.caseSensitive,
+    useRegex: params.useRegex,
+    level: params.level || null,
+    excludeQuery: params.excludeQuery || null,
+    timeStart: params.timeStart || null,
+    timeEnd: params.timeEnd || null,
+    contextRadius: params.contextRadius,
+    outputPath: params.outputPath,
+  });
+}
+
+export async function exportLogSnippet(
+  text: string,
+  outputPath: string
+): Promise<ExportLogResult> {
+  return invoke<ExportLogResult>("export_log_snippet", {
+    text,
+    outputPath,
   });
 }
 
