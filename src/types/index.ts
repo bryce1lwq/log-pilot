@@ -1,5 +1,13 @@
 export type AppTheme = "dark" | "light";
 
+export interface ProjectProfile {
+  id: string;
+  name: string;
+  projectPath: string;
+  ddlPath: string;
+  packagePrefix: string;
+}
+
 export interface AppConfig {
   projectPath: string;
   ddlPath: string;
@@ -10,6 +18,8 @@ export interface AppConfig {
   maxClusters: number;
   theme: AppTheme;
   customPrompt: string;
+  projects: ProjectProfile[];
+  activeProjectId: string;
 }
 
 export interface StackFrame {
@@ -87,6 +97,9 @@ export interface DiagnosisCase {
   rootCause: string;
   verifySql: string;
   replyTemplate: string;
+  fullReport?: string;
+  sanitizedStack?: string;
+  note?: string;
 }
 
 export interface SqlGuardReport {
@@ -101,6 +114,7 @@ export interface PreparedContext {
   codeSnippets: CodeSnippet[];
   ddlMatches: DdlMatch[];
   relatedCases: DiagnosisCase[];
+  matchedProjects?: string[];
 }
 
 export type StreamChunkEvent =
@@ -127,4 +141,36 @@ export interface LlmTestResult {
 export interface LlmModelsResult {
   endpoint: string;
   models: string[];
+}
+
+export interface LogSearchMatch {
+  lineNumber: number;
+  content: string;
+  ranges: [number, number][];
+}
+
+export interface LogSearchResult {
+  query: string;
+  totalMatches: number;
+  matchedLines: number;
+  truncated: boolean;
+  elapsedMs: number;
+  matches: LogSearchMatch[];
+}
+
+export interface LogContextLine {
+  lineNumber: number;
+  content: string;
+  isTarget: boolean;
+  ranges: [number, number][];
+}
+
+export interface LogContextResult {
+  targetLine: number;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
+  lines: LogContextLine[];
 }

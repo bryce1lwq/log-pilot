@@ -4,11 +4,31 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_active_project_id() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub project_path: String,
+    #[serde(default)]
+    pub ddl_path: String,
+    #[serde(default)]
+    pub package_prefix: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
     pub project_path: String,
+    #[serde(default)]
     pub ddl_path: String,
+    #[serde(default)]
     pub package_prefix: String,
     pub api_base_url: String,
     pub api_key: String,
@@ -18,6 +38,38 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default)]
     pub custom_prompt: String,
+    #[serde(default)]
+    pub projects: Vec<ProjectProfile>,
+    #[serde(default = "default_active_project_id")]
+    pub active_project_id: String,
+}
+
+impl AppConfig {
+    pub fn effective_projects(&self) -> Vec<ProjectProfile> {
+        if !self.projects.is_empty() {
+            let active = self.active_project_id.trim();
+            if active.is_empty() || active == "auto" {
+                return self.projects.clone();
+            }
+            if let Some(found) = self.projects.iter().find(|p| p.id == active) {
+                return vec![found.clone()];
+            }
+            return self.projects.clone();
+        }
+        if !self.project_path.trim().is_empty()
+            || !self.ddl_path.trim().is_empty()
+            || !self.package_prefix.trim().is_empty()
+        {
+            return vec![ProjectProfile {
+                id: "legacy_default".to_string(),
+                name: "默认项目".to_string(),
+                project_path: self.project_path.clone(),
+                ddl_path: self.ddl_path.clone(),
+                package_prefix: self.package_prefix.clone(),
+            }];
+        }
+        Vec::new()
+    }
 }
 
 impl Default for AppConfig {
@@ -32,6 +84,8 @@ impl Default for AppConfig {
             max_clusters: 50,
             theme: default_theme(),
             custom_prompt: String::new(),
+            projects: Vec::new(),
+            active_project_id: default_active_project_id(),
         }
     }
 }
@@ -129,6 +183,12 @@ pub struct DiagnosisCase {
     pub root_cause: String,
     pub verify_sql: String,
     pub reply_template: String,
+    #[serde(default)]
+    pub full_report: String,
+    #[serde(default)]
+    pub sanitized_stack: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +207,8 @@ pub struct PreparedContext {
     pub code_snippets: Vec<CodeSnippet>,
     pub ddl_matches: Vec<DdlMatch>,
     pub related_cases: Vec<DiagnosisCase>,
+    #[serde(default)]
+    pub matched_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,4 +253,44 @@ pub struct LlmTestResult {
 pub struct LlmModelsResult {
     pub endpoint: String,
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSearchMatch {
+    pub line_number: usize,
+    pub content: String,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSearchResult {
+    pub query: String,
+    pub total_matches: usize,
+    pub matched_lines: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u128,
+    pub matches: Vec<LogSearchMatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogContextLine {
+    pub line_number: usize,
+    pub content: String,
+    pub is_target: bool,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogContextResult {
+    pub target_line: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub lines: Vec<LogContextLine>,
 }

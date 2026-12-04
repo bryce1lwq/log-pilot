@@ -1,9 +1,108 @@
-use crate::models::{CodeSnippet, StackFrame};
+use crate::models::{CodeSnippet, ProjectProfile, StackFrame};
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn prefix_match_score(project: &ProjectProfile, frames: &[StackFrame]) -> usize {
+    let prefixes: Vec<&str> = project
+        .package_prefix
+        .split(|c| c == ',' || c == ';' || c == '\n')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if prefixes.is_empty() {
+        return 0;
+    }
+    frames
+        .iter()
+        .filter(|f| prefixes.iter().any(|p| f.class_name.starts_with(p)))
+        .count()
+}
+
+pub fn locate_code_for_projects(
+    projects: &[ProjectProfile],
+    frames: &[StackFrame],
+    context_radius: usize,
+) -> (Vec<CodeSnippet>, Vec<String>) {
+    if projects.is_empty() || frames.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Prioritize business frames first, then remaining frames
+    let mut ordered_frames: Vec<&StackFrame> = frames.iter().filter(|f| f.is_business).collect();
+    ordered_frames.extend(frames.iter().filter(|f| !f.is_business));
+
+    // Order projects by package_prefix match score descending
+    let mut scored_projects: Vec<(&ProjectProfile, usize)> = projects
+        .iter()
+        .filter(|p| !p.project_path.trim().is_empty() && Path::new(p.project_path.trim()).exists())
+        .map(|p| (p, prefix_match_score(p, frames)))
+        .collect();
+    scored_projects.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut snippets = Vec::new();
+    let mut matched_projects = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut seen_roots = HashSet::new();
+
+    for (project, _) in scored_projects {
+        if snippets.len() >= 4 {
+            break;
+        }
+        let root_str = project.project_path.trim();
+        if !seen_roots.insert(root_str.to_string()) {
+            continue;
+        }
+        let root = Path::new(root_str);
+        let (java_index, xml_index) = build_file_index(root);
+        let mut hit_this_project = false;
+
+        for frame in &ordered_frames {
+            if snippets.len() >= 4 {
+                break;
+            }
+            let target_line = frame.line_number.unwrap_or(1);
+            let dedup_key = format!("{}:{}", frame.class_name, target_line);
+            if seen_keys.contains(&dedup_key) {
+                continue;
+            }
+
+            if let Some(java_path) =
+                resolve_java_file(&java_index, &frame.class_name, &frame.file_name)
+            {
+                if let Ok(content) = fs::read_to_string(&java_path) {
+                    let (start_line, end_line, code) =
+                        extract_line_window(&content, target_line, context_radius);
+
+                    let (mapper_xml_path, mapper_xml_snippet) =
+                        find_related_mapper_xml(&xml_index, &frame.class_name, &code);
+
+                    seen_keys.insert(dedup_key);
+                    hit_this_project = true;
+                    snippets.push(CodeSnippet {
+                        class_name: frame.class_name.clone(),
+                        file_path: java_path.to_string_lossy().into_owned(),
+                        target_line,
+                        start_line,
+                        end_line,
+                        code,
+                        mapper_xml_path,
+                        mapper_xml_snippet,
+                    });
+                }
+            }
+        }
+
+        if hit_this_project && !matched_projects.iter().any(|n| n == &project.name) {
+            matched_projects.push(project.name.clone());
+        }
+    }
+
+    (snippets, matched_projects)
+}
+
+#[allow(dead_code)]
 pub fn locate_code_for_frames(
     project_root: &str,
     frames: &[StackFrame],
@@ -12,46 +111,14 @@ pub fn locate_code_for_frames(
     if project_root.trim().is_empty() || frames.is_empty() {
         return Vec::new();
     }
-    let root = Path::new(project_root);
-    if !root.exists() {
-        return Vec::new();
-    }
-
-    let (java_index, xml_index) = build_file_index(root);
-    let mut snippets = Vec::new();
-    let mut seen_keys = HashSet::new();
-
-    for frame in frames.iter().take(4) {
-        let target_line = frame.line_number.unwrap_or(1);
-        let dedup_key = format!("{}:{}", frame.class_name, target_line);
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-
-        if let Some(java_path) = resolve_java_file(&java_index, &frame.class_name, &frame.file_name)
-        {
-            if let Ok(content) = fs::read_to_string(&java_path) {
-                let (start_line, end_line, code) =
-                    extract_line_window(&content, target_line, context_radius);
-
-                let (mapper_xml_path, mapper_xml_snippet) =
-                    find_related_mapper_xml(&xml_index, &frame.class_name, &code);
-
-                snippets.push(CodeSnippet {
-                    class_name: frame.class_name.clone(),
-                    file_path: java_path.to_string_lossy().into_owned(),
-                    target_line,
-                    start_line,
-                    end_line,
-                    code,
-                    mapper_xml_path,
-                    mapper_xml_snippet,
-                });
-            }
-        }
-    }
-
-    snippets
+    let single = ProjectProfile {
+        id: "single".to_string(),
+        name: "default".to_string(),
+        project_path: project_root.to_string(),
+        ddl_path: String::new(),
+        package_prefix: String::new(),
+    };
+    locate_code_for_projects(&[single], frames, context_radius).0
 }
 
 fn build_file_index(root: &Path) -> (HashMap<String, Vec<PathBuf>>, HashMap<String, PathBuf>) {

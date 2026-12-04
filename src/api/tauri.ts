@@ -7,7 +7,9 @@ import type {
   ErrorCluster,
   LlmModelsResult,
   LlmTestResult,
+  LogContextResult,
   LogScanResult,
+  LogSearchResult,
   PreparedContext,
   ScanProgressEvent,
   StreamChunkEvent,
@@ -46,6 +48,46 @@ export async function parsePastedLog(
     rawText,
     packagePrefix,
     maxClusters,
+  });
+}
+
+export async function searchLogKeywords(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  query: string;
+  caseSensitive: boolean;
+  useRegex: boolean;
+  maxResults?: number;
+}): Promise<LogSearchResult> {
+  return invoke<LogSearchResult>("search_log_keywords", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    query: params.query,
+    caseSensitive: params.caseSensitive,
+    useRegex: params.useRegex,
+    maxResults: params.maxResults ?? 500,
+  });
+}
+
+export async function readLogContext(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  targetLine: number;
+  beforeLines: number;
+  afterLines: number;
+  query?: string | null;
+  caseSensitive: boolean;
+  useRegex: boolean;
+}): Promise<LogContextResult> {
+  return invoke<LogContextResult>("read_log_context", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    targetLine: params.targetLine,
+    beforeLines: params.beforeLines,
+    afterLines: params.afterLines,
+    query: params.query ?? null,
+    caseSensitive: params.caseSensitive,
+    useRegex: params.useRegex,
   });
 }
 

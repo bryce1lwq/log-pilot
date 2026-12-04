@@ -15,10 +15,15 @@ import {
   Square,
   Copy,
   X,
+  FolderGit2,
+  Layers,
+  Sparkles,
+  FileSearch,
 } from "lucide-vue-next";
 import LogDropZone from "./components/LogDropZone.vue";
 import ErrorClusterList from "./components/ErrorClusterList.vue";
 import DiagnosisPanel from "./components/DiagnosisPanel.vue";
+import LogSearchPanel from "./components/LogSearchPanel.vue";
 import SettingsModal from "./components/SettingsModal.vue";
 import CaseDrawer from "./components/CaseDrawer.vue";
 import {
@@ -46,6 +51,7 @@ import type {
   ErrorCluster,
   LogScanResult,
   PreparedContext,
+  ProjectProfile,
   ScanProgressEvent,
   SqlGuardReport,
 } from "./types";
@@ -60,6 +66,8 @@ const config = ref<AppConfig>({
   maxClusters: 50,
   theme: getInitialTheme(),
   customPrompt: "",
+  projects: [],
+  activeProjectId: "auto",
 });
 
 const isMac =
@@ -137,6 +145,55 @@ const quickModelOptions = computed(() => {
   return list.filter((m) => m.toLowerCase().includes(q));
 });
 
+const projectMenuOpen = ref(false);
+const projectMenuRef = ref<HTMLElement | null>(null);
+
+const activeProjectLabel = computed(() => {
+  const list = config.value.projects ?? [];
+  if (list.length === 0) {
+    return "未配置项目";
+  }
+  const activeId = config.value.activeProjectId || "auto";
+  if (activeId === "auto") {
+    return list.length === 1
+      ? list[0].name
+      : `自动匹配 (${list.length}个项目)`;
+  }
+  const found = list.find((p) => p.id === activeId);
+  return found ? found.name : `自动匹配 (${list.length}个项目)`;
+});
+
+const effectivePackagePrefix = computed(() => {
+  const list = config.value.projects ?? [];
+  if (list.length === 0) {
+    return config.value.packagePrefix || "com.bosssoft";
+  }
+  const activeId = config.value.activeProjectId || "auto";
+  if (activeId === "auto") {
+    const merged = Array.from(
+      new Set(
+        list
+          .flatMap((p) => p.packagePrefix.split(/[,;\n]/))
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+    return merged.length > 0
+      ? merged.join(",")
+      : config.value.packagePrefix || "com.bosssoft";
+  }
+  const found = list.find((p) => p.id === activeId);
+  return (
+    found?.packagePrefix.trim() ||
+    config.value.packagePrefix ||
+    "com.bosssoft"
+  );
+});
+
+const workspaceMode = ref<"diagnosis" | "search">("diagnosis");
+const currentLogFilePath = ref<string | null>(null);
+const currentRawLogText = ref<string | null>(null);
+
 const dragging = ref(false);
 const scanning = ref(false);
 const scanProgress = ref<ScanProgressEvent | null>(null);
@@ -160,9 +217,46 @@ function showToast(msg: string) {
 }
 
 function handleDocMouseDown(e: MouseEvent) {
-  if (!modelMenuOpen.value) return;
-  if (modelMenuRef.value && !modelMenuRef.value.contains(e.target as Node)) {
+  const target = e.target as Node;
+  if (modelMenuOpen.value && modelMenuRef.value && !modelMenuRef.value.contains(target)) {
     modelMenuOpen.value = false;
+  }
+  if (projectMenuOpen.value && projectMenuRef.value && !projectMenuRef.value.contains(target)) {
+    projectMenuOpen.value = false;
+  }
+}
+
+function toggleProjectMenu() {
+  if ((config.value.projects ?? []).length === 0) {
+    settingsOpen.value = true;
+    return;
+  }
+  modelMenuOpen.value = false;
+  projectMenuOpen.value = !projectMenuOpen.value;
+}
+
+async function handleQuickSelectProject(projectId: string) {
+  projectMenuOpen.value = false;
+  if (projectId === (config.value.activeProjectId || "auto")) return;
+  const targetProject = (config.value.projects ?? []).find(
+    (p) => p.id === projectId
+  );
+  const next: AppConfig = {
+    ...config.value,
+    activeProjectId: projectId,
+    projectPath: targetProject?.projectPath ?? config.value.projectPath,
+    ddlPath: targetProject?.ddlPath ?? config.value.ddlPath,
+    packagePrefix: targetProject?.packagePrefix ?? config.value.packagePrefix,
+  };
+  config.value = next;
+  await saveConfig(next);
+  showToast(
+    projectId === "auto"
+      ? "已切换为自动匹配全部项目"
+      : `已切换当前项目：${targetProject?.name ?? projectId}`
+  );
+  if (selectedCluster.value) {
+    await handleSelectCluster(selectedCluster.value);
   }
 }
 
@@ -184,6 +278,7 @@ function toggleModelMenu() {
     settingsOpen.value = true;
     return;
   }
+  projectMenuOpen.value = false;
   modelMenuOpen.value = !modelMenuOpen.value;
   if (modelMenuOpen.value) {
     modelFilter.value = "";
@@ -207,6 +302,8 @@ onMounted(async () => {
       ...loaded,
       theme: normalizeTheme(loaded.theme),
       customPrompt: loaded.customPrompt ?? "",
+      projects: loaded.projects ?? [],
+      activeProjectId: loaded.activeProjectId || "auto",
     };
     applyTheme(config.value.theme, true);
     cases.value = await listCases();
@@ -259,7 +356,9 @@ async function handleSaveConfig(next: AppConfig) {
   const contextChanged =
     prev.projectPath !== next.projectPath ||
     prev.ddlPath !== next.ddlPath ||
-    prev.packagePrefix !== next.packagePrefix;
+    prev.packagePrefix !== next.packagePrefix ||
+    prev.activeProjectId !== next.activeProjectId ||
+    JSON.stringify(prev.projects ?? []) !== JSON.stringify(next.projects ?? []);
   const endpointChanged =
     prev.apiBaseUrl !== next.apiBaseUrl || prev.apiKey !== next.apiKey;
 
@@ -267,6 +366,8 @@ async function handleSaveConfig(next: AppConfig) {
     ...next,
     theme: normalizeTheme(next.theme),
     customPrompt: next.customPrompt ?? "",
+    projects: next.projects ?? [],
+    activeProjectId: next.activeProjectId || "auto",
   };
   applyTheme(config.value.theme, true);
   if (endpointChanged) {
@@ -293,11 +394,13 @@ async function handleScanFile(filePath: string) {
   preparedContext.value = null;
   markdownReport.value = "";
   sqlGuard.value = null;
+  currentLogFilePath.value = filePath;
+  currentRawLogText.value = null;
 
   try {
     const res = await scanLogFile(
       filePath,
-      config.value.packagePrefix,
+      effectivePackagePrefix.value,
       config.value.maxClusters,
       (evt) => {
         scanProgress.value = evt;
@@ -315,17 +418,19 @@ async function handleScanFile(filePath: string) {
 }
 
 async function handleParsePaste(rawText: string) {
+  currentLogFilePath.value = null;
+  currentRawLogText.value = rawText;
   try {
     const res = await parsePastedLog(
       rawText,
-      config.value.packagePrefix,
+      effectivePackagePrefix.value,
       config.value.maxClusters
     );
     scanResult.value = res;
     if (res.clusters.length > 0) {
       await handleSelectCluster(res.clusters[0]);
     } else {
-      showToast("未在粘贴内容中识别到 Java 报错堆栈");
+      showToast("未在粘贴内容中识别到 Java 报错堆栈，可直接切换「日志关键字检索」查询");
     }
   } catch (err) {
     showToast(`解析失败：${String(err)}`);
@@ -336,11 +441,28 @@ async function handleLoadDemo() {
   try {
     scanning.value = true;
     const demo = await setupDemoWorkspace();
+    const demoProject: ProjectProfile = {
+      id: "demo_workspace",
+      name: "内置演示项目",
+      projectPath: demo.projectPath,
+      ddlPath: demo.ddlPath,
+      packagePrefix: demo.packagePrefix,
+    };
+    const nextProjects = [...(config.value.projects ?? [])];
+    const existingIdx = nextProjects.findIndex((p) => p.id === demoProject.id);
+    if (existingIdx >= 0) {
+      nextProjects[existingIdx] = demoProject;
+    } else {
+      nextProjects.push(demoProject);
+    }
     config.value = {
       ...config.value,
       projectPath: demo.projectPath,
       ddlPath: demo.ddlPath,
       packagePrefix: demo.packagePrefix,
+      projects: nextProjects,
+      activeProjectId:
+        config.value.activeProjectId === "auto" ? "auto" : demoProject.id,
     };
     await saveConfig(config.value);
     showToast("已生成内置演示工程、DDL 与 7.5 万行线上日志");
@@ -351,7 +473,47 @@ async function handleLoadDemo() {
   }
 }
 
+async function handleDiagnoseSearchSnippet(payload: {
+  snippetText: string;
+  targetLine: number;
+  keyword: string;
+}) {
+  try {
+    const parsed = await parsePastedLog(
+      payload.snippetText,
+      effectivePackagePrefix.value,
+      5
+    );
+    let cluster: ErrorCluster;
+    if (parsed.clusters.length > 0) {
+      cluster = parsed.clusters[0];
+    } else {
+      cluster = {
+        id: `search_line_${payload.targetLine}_${Date.now()}`,
+        fingerprint: `KeywordSearch@${payload.keyword}:L${payload.targetLine}`,
+        exceptionType: `关键字定位日志 (第 ${payload.targetLine} 行)`,
+        message: `关键字「${payload.keyword}」上下文片段`,
+        count: 1,
+        firstSeen: `Line ${payload.targetLine}`,
+        lastSeen: `Line ${payload.targetLine}`,
+        sampleTraceId: null,
+        businessFrame: null,
+        frames: [],
+        rawSample: payload.snippetText,
+      };
+    }
+    workspaceMode.value = "diagnosis";
+    await handleSelectCluster(cluster);
+    if (preparedContext.value) {
+      await handleDiagnose();
+    }
+  } catch (err) {
+    showToast(`送入 AI 诊断失败：${String(err)}`);
+  }
+}
+
 async function handleSelectCluster(cluster: ErrorCluster) {
+  workspaceMode.value = "diagnosis";
   selectedCluster.value = cluster;
   preparedContext.value = null;
   markdownReport.value = "";
@@ -399,6 +561,34 @@ async function handleDiagnose() {
   }
 }
 
+function extractReportSummary(markdown: string): string {
+  const withoutCode = markdown.replace(/```[\s\S]*?```/g, " ");
+  const lines = withoutCode
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .map((line) =>
+      line
+        .replace(/^>\s*/, "")
+        .replace(/^[-*]\s+/, "")
+        .replace(/\*\*(.*?)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+    );
+  const plain = lines.join(" ").replace(/\s+/g, " ").trim();
+  return (plain || markdown.trim()).slice(0, 320);
+}
+
+function extractReplyTemplate(markdown: string): string {
+  const idx = markdown.search(/回复话术/);
+  if (idx < 0) return "";
+  const tail = markdown.slice(idx);
+  const quoteLines = tail
+    .split(/\r?\n/)
+    .filter((line) => line.trim().startsWith(">"))
+    .map((line) => line.trim().replace(/^>\s?/, ""));
+  return quoteLines.join("\n").trim();
+}
+
 async function handleSaveCase() {
   if (!selectedCluster.value || !markdownReport.value) return;
   const verifySql = sqlGuard.value?.safeSqls.join("\n\n") ?? "";
@@ -408,12 +598,20 @@ async function handleSaveCase() {
     exceptionType: selectedCluster.value.exceptionType,
     fingerprint: selectedCluster.value.fingerprint,
     summary: selectedCluster.value.message,
-    rootCause: markdownReport.value.slice(0, 320),
+    rootCause: extractReportSummary(markdownReport.value),
     verifySql,
-    replyTemplate: "",
+    replyTemplate: extractReplyTemplate(markdownReport.value),
+    fullReport: markdownReport.value,
+    sanitizedStack: preparedContext.value?.sanitized.sanitizedText ?? "",
+    note: "",
   };
   cases.value = await saveCase(newCase);
-  showToast("排障经验已沉淀至本地案例库");
+  showToast("完整诊断报告已沉淀至本地案例库");
+}
+
+async function handleUpdateCase(updated: DiagnosisCase) {
+  cases.value = await saveCase(updated);
+  showToast("案例备注已保存");
 }
 
 async function handleDeleteCase(caseId: string) {
@@ -450,6 +648,108 @@ async function handleDeleteCase(caseId: string) {
       </div>
 
       <div class="flex items-center gap-2">
+        <!-- Project Quick Switcher -->
+        <div ref="projectMenuRef" class="relative hidden md:block">
+          <button
+            type="button"
+            class="flex items-center gap-1.5 rounded-md border border-sky-500/30 bg-sky-50 dark:bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-700 dark:text-sky-300 transition hover:border-sky-500/50 hover:bg-sky-100/80 dark:hover:bg-sky-500/15"
+            @click="toggleProjectMenu"
+          >
+            <FolderGit2 class="h-3 w-3 shrink-0" />
+            <span class="max-w-[160px] truncate">
+              项目: {{ activeProjectLabel }}
+            </span>
+            <ChevronDown
+              v-if="(config.projects ?? []).length > 0"
+              class="h-3 w-3 shrink-0 transition-transform"
+              :class="projectMenuOpen ? 'rotate-180' : ''"
+            />
+          </button>
+
+          <div
+            v-if="projectMenuOpen"
+            class="absolute right-0 top-full z-40 mt-1.5 w-72 overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl"
+          >
+            <div
+              class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              <span>切换源码与 DDL 匹配项目</span>
+              <span class="font-mono">{{ (config.projects ?? []).length }} 个</span>
+            </div>
+
+            <div class="max-h-64 overflow-y-auto p-1">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors"
+                :class="
+                  (config.activeProjectId || 'auto') === 'auto'
+                    ? 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                "
+                @click="handleQuickSelectProject('auto')"
+              >
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5 font-medium">
+                    <Layers class="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>自动匹配全部项目（推荐）</span>
+                  </div>
+                  <p class="mt-0.5 truncate pl-5 text-[10px] text-slate-500">
+                    跨全部已配置项目自动定位源码与表 DDL
+                  </p>
+                </div>
+                <Check
+                  v-if="(config.activeProjectId || 'auto') === 'auto'"
+                  class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                />
+              </button>
+
+              <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+
+              <button
+                v-for="proj in config.projects ?? []"
+                :key="proj.id"
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors"
+                :class="
+                  config.activeProjectId === proj.id
+                    ? 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                "
+                @click="handleQuickSelectProject(proj.id)"
+              >
+                <div class="min-w-0">
+                  <p class="truncate font-medium">{{ proj.name }}</p>
+                  <p
+                    class="truncate font-mono text-[10px] text-slate-500"
+                    :title="proj.projectPath"
+                  >
+                    {{ proj.projectPath || proj.packagePrefix || "未填写路径" }}
+                  </p>
+                </div>
+                <Check
+                  v-if="config.activeProjectId === proj.id"
+                  class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                />
+              </button>
+            </div>
+
+            <div
+              class="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-1.5"
+            >
+              <button
+                type="button"
+                class="w-full rounded-lg px-2.5 py-1.5 text-center text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-200"
+                @click="
+                  projectMenuOpen = false;
+                  settingsOpen = true;
+                "
+              >
+                管理 / 新增项目配置...
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div ref="modelMenuRef" class="relative hidden sm:block">
           <button
             type="button"
@@ -631,18 +931,74 @@ async function handleDeleteCase(caseId: string) {
         />
       </aside>
 
-      <!-- Right Workspace: Diagnosis Panel -->
-      <section class="flex-1 overflow-hidden bg-slate-50 dark:bg-slate-950/60">
-        <DiagnosisPanel
-          :cluster="selectedCluster"
-          :context="preparedContext"
-          :preparing="preparing"
-          :diagnosing="diagnosing"
-          :markdown-report="markdownReport"
-          :sql-guard="sqlGuard"
-          @diagnose="handleDiagnose"
-          @save-case="handleSaveCase"
-        />
+      <!-- Right Workspace: Diagnosis Panel & Log Keyword Search -->
+      <section
+        class="flex flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-slate-950/60"
+      >
+        <!-- Workspace Mode Switch Bar -->
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 px-4 py-1.5"
+        >
+          <div
+            class="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
+              :class="
+                workspaceMode === 'diagnosis'
+                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              "
+              @click="workspaceMode = 'diagnosis'"
+            >
+              <Sparkles class="h-3.5 w-3.5" />
+              异常聚类诊断
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition"
+              :class="
+                workspaceMode === 'search'
+                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              "
+              @click="workspaceMode = 'search'"
+            >
+              <FileSearch class="h-3.5 w-3.5" />
+              日志关键字检索
+            </button>
+          </div>
+
+          <span
+            v-if="scanResult"
+            class="hidden lg:inline truncate max-w-xs font-mono text-[11px] text-slate-500"
+            :title="scanResult.fileName"
+          >
+            {{ scanResult.fileName }} · {{ scanResult.totalLines.toLocaleString() }} 行
+          </span>
+        </div>
+
+        <div class="flex-1 overflow-hidden">
+          <DiagnosisPanel
+            v-show="workspaceMode === 'diagnosis'"
+            :cluster="selectedCluster"
+            :context="preparedContext"
+            :preparing="preparing"
+            :diagnosing="diagnosing"
+            :markdown-report="markdownReport"
+            :sql-guard="sqlGuard"
+            @diagnose="handleDiagnose"
+            @save-case="handleSaveCase"
+          />
+          <LogSearchPanel
+            v-show="workspaceMode === 'search'"
+            :file-path="currentLogFilePath"
+            :raw-text="currentRawLogText"
+            :file-name="scanResult?.fileName ?? null"
+            @diagnose-snippet="handleDiagnoseSearchSnippet"
+          />
+        </div>
       </section>
     </main>
 
@@ -665,6 +1021,7 @@ async function handleDeleteCase(caseId: string) {
       :open="casesOpen"
       :cases="cases"
       @close="casesOpen = false"
+      @update="handleUpdateCase"
       @delete="handleDeleteCase"
     />
   </div>

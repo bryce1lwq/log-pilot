@@ -3,13 +3,15 @@ mod ddl_matcher;
 mod demo_data;
 mod llm_client;
 mod log_parser;
+mod log_searcher;
 mod models;
 mod sanitizer;
 mod store;
 
 use models::{
     AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, LlmModelsResult, LlmTestResult,
-    LogScanResult, PreparedContext, ScanProgressEvent, StreamChunkEvent,
+    LogContextResult, LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent,
+    StreamChunkEvent,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -68,10 +70,19 @@ async fn prepare_diagnosis_context(
     let app_dir = get_app_dir(&app)?;
     tokio::task::spawn_blocking(move || {
         let sanitized = sanitizer::sanitize_text(&cluster.raw_sample);
-        let code_snippets =
-            code_locator::locate_code_for_frames(&config.project_path, &cluster.frames, 25);
-        let ddl_matches =
-            ddl_matcher::match_ddls(&config.ddl_path, &code_snippets, &sanitized.sanitized_text);
+        let effective_projects = config.effective_projects();
+        let (code_snippets, mut matched_projects) =
+            code_locator::locate_code_for_projects(&effective_projects, &cluster.frames, 25);
+        let (ddl_matches, ddl_projects) = ddl_matcher::match_ddls_for_projects(
+            &effective_projects,
+            &code_snippets,
+            &sanitized.sanitized_text,
+        );
+        for name in ddl_projects {
+            if !matched_projects.iter().any(|p| p == &name) {
+                matched_projects.push(name);
+            }
+        }
         let related_cases =
             store::find_related_cases(&app_dir, &cluster.fingerprint, &cluster.exception_type);
 
@@ -80,10 +91,75 @@ async fn prepare_diagnosis_context(
             code_snippets,
             ddl_matches,
             related_cases,
+            matched_projects,
         }
     })
     .await
     .map_err(|e| format!("上下文组装任务失败: {e}"))
+}
+
+#[tauri::command]
+async fn search_log_keywords(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    query: String,
+    case_sensitive: bool,
+    use_regex: bool,
+    max_results: usize,
+) -> Result<LogSearchResult, String> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(path_str) = file_path.filter(|p| !p.trim().is_empty()) {
+            let path = PathBuf::from(path_str);
+            log_searcher::search_log_file(&path, &query, case_sensitive, use_regex, max_results)
+        } else if let Some(text) = raw_text {
+            log_searcher::search_raw_text(&text, &query, case_sensitive, use_regex, max_results)
+        } else {
+            Err("请先导入日志文件或粘贴日志内容后再搜索".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("日志检索任务异常终止: {e}"))?
+}
+
+#[tauri::command]
+async fn read_log_context(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    target_line: usize,
+    before_lines: usize,
+    after_lines: usize,
+    query: Option<String>,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Result<LogContextResult, String> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(path_str) = file_path.filter(|p| !p.trim().is_empty()) {
+            let path = PathBuf::from(path_str);
+            log_searcher::read_file_context(
+                &path,
+                target_line,
+                before_lines,
+                after_lines,
+                query.as_deref(),
+                case_sensitive,
+                use_regex,
+            )
+        } else if let Some(text) = raw_text {
+            log_searcher::read_raw_text_context(
+                &text,
+                target_line,
+                before_lines,
+                after_lines,
+                query.as_deref(),
+                case_sensitive,
+                use_regex,
+            )
+        } else {
+            Err("当前没有可读取的日志来源".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("读取日志上下文失败: {e}"))?
 }
 
 #[tauri::command]
@@ -165,6 +241,8 @@ pub fn run() {
             save_config,
             scan_log_file,
             parse_pasted_log,
+            search_log_keywords,
+            read_log_context,
             prepare_diagnosis_context,
             get_default_prompt,
             list_llm_models,

@@ -216,6 +216,14 @@ fn process_line(
     }
 }
 
+fn matches_package_prefix(class_name: &str, package_prefix: &str) -> bool {
+    package_prefix
+        .split(|c| c == ',' || c == ';' || c == '\n')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|prefix| class_name.starts_with(prefix))
+}
+
 fn extract_trace_id(line: &str) -> Option<String> {
     TRACE_ID_RE
         .captures(line)
@@ -257,7 +265,7 @@ fn flush_event(
             let line_number = caps
                 .get(4)
                 .and_then(|m| m.as_str().parse::<usize>().ok());
-            let is_business = !package_prefix.is_empty() && class_name.starts_with(package_prefix);
+            let is_business = matches_package_prefix(&class_name, package_prefix);
 
             let frame = StackFrame {
                 class_name,

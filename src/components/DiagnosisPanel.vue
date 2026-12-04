@@ -13,6 +13,7 @@ import {
   Loader2,
   Eye,
   EyeOff,
+  FolderGit2,
 } from "lucide-vue-next";
 import type {
   ErrorCluster,
@@ -159,6 +160,13 @@ function handleSaveCase() {
           >
             <Database class="h-3.5 w-3.5" />
             匹配表 DDL {{ context.ddlMatches.length }} 张
+          </span>
+          <span
+            v-if="context.matchedProjects && context.matchedProjects.length > 0"
+            class="flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 px-2 py-0.5 text-indigo-700 dark:text-indigo-300"
+          >
+            <FolderGit2 class="h-3.5 w-3.5" />
+            命中项目：{{ context.matchedProjects.join("、") }}
           </span>
         </div>
       </div>

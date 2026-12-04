@@ -1,4 +1,4 @@
-use crate::models::{CodeSnippet, DdlMatch};
+use crate::models::{CodeSnippet, DdlMatch, ProjectProfile};
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
@@ -9,6 +9,44 @@ static CREATE_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\x22]?([a-zA-Z0-9_]+)[`'\x22]?\s*\(.*?\)\s*[^;]*;")
         .unwrap()
 });
+
+pub fn match_ddls_for_projects(
+    projects: &[ProjectProfile],
+    code_snippets: &[CodeSnippet],
+    sanitized_stack: &str,
+) -> (Vec<DdlMatch>, Vec<String>) {
+    let mut results = Vec::new();
+    let mut seen_tables = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let mut matched_projects = Vec::new();
+
+    for project in projects {
+        let path_str = project.ddl_path.trim();
+        if path_str.is_empty() || !seen_paths.insert(path_str.to_string()) {
+            continue;
+        }
+        let found = match_ddls(path_str, code_snippets, sanitized_stack);
+        let mut hit_this_project = false;
+        for item in found {
+            let key = item.table_name.to_lowercase();
+            if seen_tables.insert(key) {
+                results.push(item);
+                hit_this_project = true;
+                if results.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        if hit_this_project && !matched_projects.iter().any(|n| n == &project.name) {
+            matched_projects.push(project.name.clone());
+        }
+        if results.len() >= 5 {
+            break;
+        }
+    }
+
+    (results, matched_projects)
+}
 
 pub fn match_ddls(
     ddl_path: &str,

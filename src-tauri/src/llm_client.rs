@@ -135,9 +135,13 @@ pub fn build_prompt(
         user_prompt.push_str("\n### 历史相似排障案例参考\n");
         for case in &ctx.related_cases {
             user_prompt.push_str(&format!(
-                "- 历史异常：{} | 根因：{} | 核查 SQL：{}\n",
+                "- 历史异常：{} | 根因摘要：{} | 核查 SQL：{}",
                 case.exception_type, case.root_cause, case.verify_sql
             ));
+            if !case.note.trim().is_empty() {
+                user_prompt.push_str(&format!(" | 人工补充结论：{}", case.note.trim()));
+            }
+            user_prompt.push('\n');
         }
     }
 
@@ -873,6 +877,7 @@ DELETE FROM t_expense_bill WHERE id = 1;
             code_snippets: vec![],
             ddl_matches: vec![],
             related_cases: vec![],
+            matched_projects: vec![],
         };
 
         let (default_sys, user_msg) = build_prompt(&cluster, &ctx, "   ");
@@ -897,5 +902,24 @@ DELETE FROM t_expense_bill WHERE id = 1;
         let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.custom_prompt, "");
+    }
+
+    #[test]
+    fn legacy_diagnosis_case_deserializes_with_new_optional_fields() {
+        let legacy_case = r#"{
+            "id": "case_1",
+            "createdAt": "2026/12/4 15:17:21",
+            "exceptionType": "java.sql.SQLException",
+            "fingerprint": "SQLException@RuleExecLogRepository",
+            "summary": "value too large for column",
+            "rootCause": "字段长度超限",
+            "verifySql": "SELECT * FROM all_tab_columns;",
+            "replyTemplate": ""
+        }"#;
+        let parsed: crate::models::DiagnosisCase = serde_json::from_str(legacy_case).unwrap();
+        assert_eq!(parsed.id, "case_1");
+        assert_eq!(parsed.full_report, "");
+        assert_eq!(parsed.sanitized_stack, "");
+        assert_eq!(parsed.note, "");
     }
 }
