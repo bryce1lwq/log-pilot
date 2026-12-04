@@ -1,15 +1,24 @@
 use crate::models::{ErrorCluster, LogScanResult, ScanProgressEvent, StackFrame};
+use aho_corasick::AhoCorasick;
+use memchr::memmem;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-static TIMESTAMP_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:[.,]\d{3})?)\s+([A-Z]+)\b").unwrap()
+const READ_BUF_SIZE: usize = 512 * 1024;
+const HEADER_LEVEL_SCAN_LIMIT: usize = 320;
+
+static EXCEPTION_HINT_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(["Exception", "Error", "Throwable"]).unwrap()
 });
+
+static EXCEPTION_WORD_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"Exception"));
 
 static STACK_FRAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*at\s+([\w.$]+)\.([\w$<>]+)\(([^():]+)(?::(\d+))?\)").unwrap()
@@ -24,16 +33,220 @@ static TRACE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:traceId|trace_id|X-Trace-Id|tid)\s*[:=]\s*([a-zA-Z0-9_-]{6,64})").unwrap()
 });
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
 #[derive(Default)]
 struct RawErrorEvent {
     timestamp: String,
     trace_id: Option<String>,
+    is_error_level: bool,
     lines: Vec<String>,
 }
 
 impl RawErrorEvent {
     fn is_empty(&self) -> bool {
         self.lines.is_empty()
+    }
+}
+
+#[inline]
+fn strip_line_ending_and_bom(mut slice: &[u8], is_first_line: bool) -> &[u8] {
+    if let Some(s) = slice.strip_suffix(b"\n") {
+        slice = s;
+    }
+    if let Some(s) = slice.strip_suffix(b"\r") {
+        slice = s;
+    }
+    if is_first_line {
+        if let Some(s) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            slice = s;
+        }
+    }
+    slice
+}
+
+#[inline]
+fn trim_ascii_start(mut slice: &[u8]) -> &[u8] {
+    while let Some(&b) = slice.first() {
+        if b == b' ' || b == b'\t' {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+#[inline]
+fn is_4_digits(b: &[u8]) -> bool {
+    b.len() >= 4
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+}
+
+#[inline]
+fn is_2_digits(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit()
+}
+
+#[inline]
+fn classify_level_token(token: &[u8]) -> Option<HeaderLevel> {
+    if token.len() == 1 {
+        return match token[0].to_ascii_uppercase() {
+            b'E' | b'F' => Some(HeaderLevel::Error),
+            b'W' => Some(HeaderLevel::Warn),
+            b'I' => Some(HeaderLevel::Info),
+            b'D' | b'T' => Some(HeaderLevel::Debug),
+            _ => None,
+        };
+    }
+    if token.eq_ignore_ascii_case(b"ERROR") || token.eq_ignore_ascii_case(b"FATAL") {
+        Some(HeaderLevel::Error)
+    } else if token.eq_ignore_ascii_case(b"WARN") || token.eq_ignore_ascii_case(b"WARNING") {
+        Some(HeaderLevel::Warn)
+    } else if token.eq_ignore_ascii_case(b"INFO") {
+        Some(HeaderLevel::Info)
+    } else if token.eq_ignore_ascii_case(b"DEBUG") || token.eq_ignore_ascii_case(b"TRACE") {
+        Some(HeaderLevel::Debug)
+    } else {
+        None
+    }
+}
+
+/// Scans the leading header portion (up to `HEADER_LEVEL_SCAN_LIMIT` bytes, stopping before JSON `{`)
+/// for either bare word levels (`ERROR`, `INFO`, ...) or bracketed levels (`[E]`, `[I]`, `[ERROR]`, ...).
+fn detect_header_level(prefix: &[u8]) -> Option<HeaderLevel> {
+    let limit = prefix.len().min(HEADER_LEVEL_SCAN_LIMIT);
+    let scan = &prefix[..limit];
+    let mut i = 0usize;
+
+    while i < scan.len() {
+        let b = scan[i];
+        if b == b'{' {
+            break;
+        }
+        if b == b'[' {
+            let start = i + 1;
+            if let Some(rel_end) = memchr::memchr(b']', &scan[start..]) {
+                let inner = &scan[start..start + rel_end];
+                let mut trimmed = trim_ascii_start(inner);
+                while let Some(&last) = trimmed.last() {
+                    if last == b' ' || last == b'\t' {
+                        trimmed = &trimmed[..trimmed.len() - 1];
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(lvl) = classify_level_token(trimmed) {
+                    return Some(lvl);
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() {
+            let prev_is_sep = i == 0 || scan[i - 1] == b' ' || scan[i - 1] == b'\t';
+            let mut end = i + 1;
+            while end < scan.len() && scan[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if prev_is_sep {
+                let next_is_sep = end == scan.len()
+                    || scan[end] == b' '
+                    || scan[end] == b'\t'
+                    || scan[end] == b']';
+                if next_is_sep && end - i >= 4 {
+                    if let Some(lvl) = classify_level_token(&scan[i..end]) {
+                        return Some(lvl);
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+/// Zero-allocation O(1) log header parser.
+/// Supports both standard (`2026-12-03 10:01:02.456 ERROR ...`) and bracketed
+/// (`[2026-12-03 09:32:18.125] [svc] [thread] [TID: ...] [E] ...`) formats.
+fn parse_header_bytes(line: &[u8]) -> Option<(&[u8], Option<HeaderLevel>)> {
+    let (ts_start, has_bracket) = if line.first() == Some(&b'[') {
+        (1usize, true)
+    } else {
+        (0usize, false)
+    };
+
+    if line.len() < ts_start + 19 {
+        return None;
+    }
+
+    let s = &line[ts_start..];
+    if !is_4_digits(&s[0..4])
+        || s[4] != b'-'
+        || !is_2_digits(&s[5..7])
+        || s[7] != b'-'
+        || !is_2_digits(&s[8..10])
+        || (s[10] != b' ' && s[10] != b'T')
+        || !is_2_digits(&s[11..13])
+        || s[13] != b':'
+        || !is_2_digits(&s[14..16])
+        || s[16] != b':'
+        || !is_2_digits(&s[17..19])
+    {
+        return None;
+    }
+
+    let mut ts_end = ts_start + 19;
+    if ts_end < line.len() && (line[ts_end] == b'.' || line[ts_end] == b',') {
+        let frac_start = ts_end + 1;
+        let mut frac_end = frac_start;
+        while frac_end < line.len() && line[frac_end].is_ascii_digit() && frac_end - frac_start < 9
+        {
+            frac_end += 1;
+        }
+        if frac_end > frac_start {
+            ts_end = frac_end;
+        }
+    }
+
+    let after_ts = if has_bracket {
+        if ts_end < line.len() && line[ts_end] == b']' {
+            ts_end + 1
+        } else {
+            return None;
+        }
+    } else if ts_end == line.len() || line[ts_end] == b' ' || line[ts_end] == b'\t' {
+        ts_end
+    } else {
+        return None;
+    };
+
+    let ts_bytes = &line[ts_start..ts_end];
+    let level = detect_header_level(&line[after_ts..]);
+    Some((ts_bytes, level))
+}
+
+#[inline]
+fn bytes_to_cow_str(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
     }
 }
 
@@ -47,15 +260,15 @@ where
     F: FnMut(ScanProgressEvent),
 {
     let start = Instant::now();
-    let file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
+    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
     let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown.log".to_string());
 
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut line_buf = String::with_capacity(512);
+    let mut chunk = vec![0u8; READ_BUF_SIZE];
+    let mut carry: Vec<u8> = Vec::with_capacity(4096);
     let mut bytes_read: u64 = 0;
     let mut total_lines: usize = 0;
     let mut total_error_events: usize = 0;
@@ -63,32 +276,68 @@ where
     let mut current_event = RawErrorEvent::default();
 
     loop {
-        line_buf.clear();
-        let n = reader
-            .read_line(&mut line_buf)
+        let n = file
+            .read(&mut chunk)
             .map_err(|e| format!("读取日志失败: {e}"))?;
         if n == 0 {
+            if !carry.is_empty() {
+                total_lines += 1;
+                let line = strip_line_ending_and_bom(&carry, total_lines == 1);
+                process_line_bytes(
+                    line,
+                    package_prefix,
+                    &mut current_event,
+                    &mut clusters_map,
+                    &mut total_error_events,
+                );
+                carry.clear();
+            }
             break;
         }
-        bytes_read += n as u64;
-        total_lines += 1;
 
-        let line = line_buf.trim_end_matches(&['\r', '\n'][..]);
-        process_line(
-            line,
-            package_prefix,
-            &mut current_event,
-            &mut clusters_map,
-            &mut total_error_events,
-        );
+        let buf = &chunk[..n];
+        let mut start_pos = 0usize;
 
-        if total_lines % 20_000 == 0 {
-            on_progress(ScanProgressEvent {
-                bytes_read,
-                total_bytes,
-                lines_scanned: total_lines,
-                clusters_found: clusters_map.len(),
-            });
+        for pos in memchr::memchr_iter(b'\n', buf) {
+            total_lines += 1;
+            if !carry.is_empty() {
+                carry.extend_from_slice(&buf[start_pos..=pos]);
+                bytes_read += carry.len() as u64;
+                let line = strip_line_ending_and_bom(&carry, total_lines == 1);
+                process_line_bytes(
+                    line,
+                    package_prefix,
+                    &mut current_event,
+                    &mut clusters_map,
+                    &mut total_error_events,
+                );
+                carry.clear();
+            } else {
+                let raw = &buf[start_pos..=pos];
+                bytes_read += raw.len() as u64;
+                let line = strip_line_ending_and_bom(raw, total_lines == 1);
+                process_line_bytes(
+                    line,
+                    package_prefix,
+                    &mut current_event,
+                    &mut clusters_map,
+                    &mut total_error_events,
+                );
+            }
+            start_pos = pos + 1;
+
+            if total_lines % 20_000 == 0 {
+                on_progress(ScanProgressEvent {
+                    bytes_read,
+                    total_bytes,
+                    lines_scanned: total_lines,
+                    clusters_found: clusters_map.len(),
+                });
+            }
+        }
+
+        if start_pos < n {
+            carry.extend_from_slice(&buf[start_pos..n]);
         }
     }
 
@@ -133,9 +382,10 @@ pub fn parse_raw_text(
     let mut clusters_map: HashMap<String, ErrorCluster> = HashMap::new();
     let mut current_event = RawErrorEvent::default();
 
-    for line in text.lines() {
+    for raw_line in text.lines() {
         total_lines += 1;
-        process_line(
+        let line = strip_line_ending_and_bom(raw_line.as_bytes(), total_lines == 1);
+        process_line_bytes(
             line,
             package_prefix,
             &mut current_event,
@@ -167,52 +417,77 @@ pub fn parse_raw_text(
     }
 }
 
-fn process_line(
-    line: &str,
+fn process_line_bytes(
+    line: &[u8],
     package_prefix: &str,
     current_event: &mut RawErrorEvent,
     clusters_map: &mut HashMap<String, ErrorCluster>,
     total_error_events: &mut usize,
 ) {
-    if let Some(caps) = TIMESTAMP_LINE_RE.captures(line) {
+    if let Some((ts_bytes, level)) = parse_header_bytes(line) {
         if !current_event.is_empty() {
             flush_event(current_event, package_prefix, clusters_map, total_error_events);
             *current_event = RawErrorEvent::default();
         }
-        let ts = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-        let level = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if level == "ERROR" || level == "FATAL" || line.contains("Exception") {
-            current_event.timestamp = ts;
-            current_event.trace_id = extract_trace_id(line);
-            current_event.lines.push(line.to_string());
+
+        let is_error_level = matches!(level, Some(HeaderLevel::Error));
+        if is_error_level || EXCEPTION_WORD_FINDER.find(line).is_some() {
+            let line_str = bytes_to_cow_str(line);
+            current_event.timestamp = String::from_utf8_lossy(ts_bytes).into_owned();
+            current_event.is_error_level = is_error_level;
+            current_event.trace_id = extract_trace_id(&line_str);
+            current_event.lines.push(line_str.into_owned());
         }
         return;
     }
 
-    let is_continuation = line.starts_with('\t')
-        || line.starts_with("    at ")
-        || line.starts_with("at ")
-        || line.starts_with("Caused by:")
-        || line.starts_with("Suppressed:")
-        || line.trim_start().starts_with("... ")
-        || EXCEPTION_HEADER_RE.is_match(line);
+    let trimmed = trim_ascii_start(line);
+    let is_at_frame = trimmed.starts_with(b"at ");
+    let is_fast_continuation = line.starts_with(b"\t")
+        || is_at_frame
+        || line.starts_with(b"Caused by:")
+        || line.starts_with(b"Suppressed:")
+        || trimmed.starts_with(b"... ");
 
     if !current_event.is_empty() {
-        if is_continuation || current_event.lines.len() < 3 {
+        let should_keep = if is_fast_continuation || current_event.lines.len() < 3 {
+            true
+        } else if EXCEPTION_HINT_AC.is_match(line) {
+            let line_str = bytes_to_cow_str(line);
+            EXCEPTION_HEADER_RE.is_match(&line_str)
+        } else {
+            false
+        };
+
+        if should_keep {
             if current_event.lines.len() < 120 {
+                let line_str = bytes_to_cow_str(line);
                 if current_event.trace_id.is_none() {
-                    current_event.trace_id = extract_trace_id(line);
+                    current_event.trace_id = extract_trace_id(&line_str);
                 }
-                current_event.lines.push(line.to_string());
+                current_event.lines.push(line_str.into_owned());
             }
         } else {
             flush_event(current_event, package_prefix, clusters_map, total_error_events);
             *current_event = RawErrorEvent::default();
         }
-    } else if EXCEPTION_HEADER_RE.is_match(line) || STACK_FRAME_RE.is_match(line) {
+        return;
+    }
+
+    // Fast skip for non-header, non-exception lines when no error event is open
+    let has_exc_hint = EXCEPTION_HINT_AC.is_match(line);
+    if !has_exc_hint && !is_at_frame {
+        return;
+    }
+
+    let line_str = bytes_to_cow_str(line);
+    let matched = (has_exc_hint && EXCEPTION_HEADER_RE.is_match(&line_str))
+        || (is_at_frame && STACK_FRAME_RE.is_match(&line_str));
+    if matched {
         current_event.timestamp = "实时粘贴".to_string();
-        current_event.trace_id = extract_trace_id(line);
-        current_event.lines.push(line.to_string());
+        current_event.is_error_level = false;
+        current_event.trace_id = extract_trace_id(&line_str);
+        current_event.lines.push(line_str.into_owned());
     }
 }
 
@@ -244,48 +519,54 @@ fn flush_event(
     let mut in_caused_by = false;
 
     for line in &event.lines {
-        if let Some(caps) = EXCEPTION_HEADER_RE.captures(line.trim()) {
-            let exc = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            let msg = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
-            if !exc.is_empty() {
-                let is_caused = line.trim_start().starts_with("Caused by:");
-                if is_caused || root_exception_type.is_empty() {
-                    root_exception_type = exc.to_string();
-                    root_message = msg.to_string();
-                    if is_caused {
-                        in_caused_by = true;
-                        last_caused_by_frames.clear();
+        if EXCEPTION_HINT_AC.is_match(line.as_bytes()) {
+            if let Some(caps) = EXCEPTION_HEADER_RE.captures(line.trim()) {
+                let exc = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                let msg = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+                if !exc.is_empty() {
+                    let is_caused = line.trim_start().starts_with("Caused by:");
+                    if is_caused || root_exception_type.is_empty() {
+                        root_exception_type = exc.to_string();
+                        root_message = msg.to_string();
+                        if is_caused {
+                            in_caused_by = true;
+                            last_caused_by_frames.clear();
+                        }
                     }
+                    continue;
                 }
             }
-        } else if let Some(caps) = STACK_FRAME_RE.captures(line) {
-            let class_name = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-            let method_name = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-            let file_name = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
-            let line_number = caps
-                .get(4)
-                .and_then(|m| m.as_str().parse::<usize>().ok());
-            let is_business = matches_package_prefix(&class_name, package_prefix);
+        }
+        if trim_ascii_start(line.as_bytes()).starts_with(b"at ") {
+            if let Some(caps) = STACK_FRAME_RE.captures(line) {
+                let class_name = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+                let method_name = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+                let file_name = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+                let line_number = caps
+                    .get(4)
+                    .and_then(|m| m.as_str().parse::<usize>().ok());
+                let is_business = matches_package_prefix(&class_name, package_prefix);
 
-            let frame = StackFrame {
-                class_name,
-                method_name,
-                file_name,
-                line_number,
-                raw_line: line.trim().to_string(),
-                is_business,
-            };
-            if in_caused_by {
-                last_caused_by_frames.push(frame.clone());
+                let frame = StackFrame {
+                    class_name,
+                    method_name,
+                    file_name,
+                    line_number,
+                    raw_line: line.trim().to_string(),
+                    is_business,
+                };
+                if in_caused_by {
+                    last_caused_by_frames.push(frame.clone());
+                }
+                all_frames.push(frame);
             }
-            all_frames.push(frame);
         }
     }
 
     if root_exception_type.is_empty() && all_frames.is_empty() {
         // Check if it is an ERROR log line with meaningful message
         if let Some(first) = event.lines.first() {
-            if !first.contains("ERROR") && !first.contains("FATAL") {
+            if !event.is_error_level && !first.contains("ERROR") && !first.contains("FATAL") {
                 return;
             }
             root_exception_type = "ApplicationErrorLog".to_string();
@@ -394,6 +675,8 @@ fn simple_hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::fs;
 
     #[test]
     fn clusters_repeated_java_exceptions_and_picks_caused_by() {
@@ -420,5 +703,29 @@ java.lang.NullPointerException: Cannot invoke "java.math.BigDecimal.compareTo(ja
         let bf = c.business_frame.as_ref().expect("should find business frame");
         assert_eq!(bf.class_name, "com.bosssoft.expense.service.ExpenseAuditService");
         assert_eq!(bf.line_number, Some(42));
+    }
+
+    #[test]
+    fn parses_bracketed_production_log_timestamps_and_skips_info_json() {
+        let sample = "\u{FEFF}[2026-12-03 09:32:18.125] [certificate-reimburse-assembly-server] [http-nio-8080-exec-8] [TID: 1d0656e3bc6147c8] [I] [ReimburseServiceImpl:107] 直通报销入参:{\"status\":\"ERROR\",\"agencyId\":\"576697\"}\r\n\
+[2026-12-03 09:32:18.663] [certificate-reimburse-assembly-server] [http-nio-8080-exec-8] [TID: 1d0656e3bc6147c8] [E] [BeforeEventAdapterImpl:83] 关联报销失败\r\n\
+com.bosssoft.expense.FeignInvokeException: 劳务费不能重复报销\r\n\
+\tat com.bosssoft.expense.adapter.BeforeEventAdapterImpl.relateReimburse(BeforeEventAdapterImpl.java:83)\r\n\
+[2026-12-03 09:32:19.001] [certificate-reimburse-assembly-server] [http-nio-8080-exec-9] [TID: 2f99887766554433] [I] [ReimburseServiceImpl:120] 正常结束\r\n";
+
+        let tmp = env::temp_dir().join("log_pilot_bracket_parser_test.log");
+        fs::write(&tmp, sample).unwrap();
+
+        let res = parse_log_file(&tmp, "com.bosssoft", 20, |_| {}).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(res.total_lines, 5);
+        assert_eq!(res.total_error_events, 1);
+        assert_eq!(res.clusters.len(), 1);
+        let c = &res.clusters[0];
+        assert_eq!(c.first_seen, "2026-12-03 09:32:18.663");
+        assert_eq!(c.last_seen, "2026-12-03 09:32:18.663");
+        assert_eq!(c.sample_trace_id.as_deref(), Some("1d0656e3bc6147c8"));
+        assert_eq!(c.exception_type, "com.bosssoft.expense.FeignInvokeException");
     }
 }

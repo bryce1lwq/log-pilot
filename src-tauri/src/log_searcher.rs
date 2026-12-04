@@ -2,26 +2,18 @@ use crate::models::{
     ExportLogResult, HighlightSpan, LogContextLine, LogContextResult, LogSearchMatch,
     LogSearchResult,
 };
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::LazyLock;
 use std::time::Instant;
 
+const READ_BUF_SIZE: usize = 512 * 1024;
+const HEADER_LEVEL_SCAN_LIMIT: usize = 320;
 const MAX_DISPLAY_CHARS: usize = 4000;
 const COLOR_PALETTE_SIZE: usize = 5;
-
-static HEADER_TS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[?(?:(\d{4}-\d{2}-\d{2})[T\s])?(\d{2}:\d{2}:\d{2})(?:[.,]\d{1,6})?\]?").unwrap()
-});
-
-static LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:^|\s|\[)(FATAL|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE)(?:\s|\]|$)|\[(F|E|W|I|D|T)\]",
-    )
-    .unwrap()
-});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -31,25 +23,118 @@ enum LogLevel {
     Debug,
 }
 
-impl LogLevel {
-    fn from_filter(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "ERROR" | "FATAL" | "E" | "F" => Some(Self::Error),
-            "WARN" | "WARNING" | "W" => Some(Self::Warn),
-            "INFO" | "I" => Some(Self::Info),
-            "DEBUG" | "TRACE" | "D" | "T" => Some(Self::Debug),
-            _ => None,
+#[inline]
+fn trim_ascii_start(mut slice: &[u8]) -> &[u8] {
+    while let Some(&b) = slice.first() {
+        if b == b' ' || b == b'\t' {
+            slice = &slice[1..];
+        } else {
+            break;
         }
     }
+    slice
+}
 
-    fn detect_in_line(line: &str) -> Option<Self> {
-        let caps = LEVEL_RE.captures(line)?;
-        let token = caps
-            .get(1)
-            .or_else(|| caps.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        Self::from_filter(token)
+#[inline]
+fn is_4_digits(b: &[u8]) -> bool {
+    b.len() >= 4
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+}
+
+#[inline]
+fn is_2_digits(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit()
+}
+
+#[inline]
+fn classify_level_token(token: &[u8]) -> Option<LogLevel> {
+    if token.len() == 1 {
+        return match token[0].to_ascii_uppercase() {
+            b'E' | b'F' => Some(LogLevel::Error),
+            b'W' => Some(LogLevel::Warn),
+            b'I' => Some(LogLevel::Info),
+            b'D' | b'T' => Some(LogLevel::Debug),
+            _ => None,
+        };
+    }
+    if token.eq_ignore_ascii_case(b"ERROR") || token.eq_ignore_ascii_case(b"FATAL") {
+        Some(LogLevel::Error)
+    } else if token.eq_ignore_ascii_case(b"WARN") || token.eq_ignore_ascii_case(b"WARNING") {
+        Some(LogLevel::Warn)
+    } else if token.eq_ignore_ascii_case(b"INFO") {
+        Some(LogLevel::Info)
+    } else if token.eq_ignore_ascii_case(b"DEBUG") || token.eq_ignore_ascii_case(b"TRACE") {
+        Some(LogLevel::Debug)
+    } else {
+        None
+    }
+}
+
+impl LogLevel {
+    fn from_filter(raw: &str) -> Option<Self> {
+        classify_level_token(raw.trim().as_bytes())
+    }
+
+    fn detect_bytes(line: &[u8]) -> Option<Self> {
+        let limit = line.len().min(HEADER_LEVEL_SCAN_LIMIT);
+        let scan = &line[..limit];
+        let mut i = 0usize;
+
+        while i < scan.len() {
+            let b = scan[i];
+            if b == b'{' {
+                break;
+            }
+            if b == b'[' {
+                let start = i + 1;
+                if let Some(rel_end) = memchr::memchr(b']', &scan[start..]) {
+                    let inner = &scan[start..start + rel_end];
+                    let mut trimmed = trim_ascii_start(inner);
+                    while let Some(&last) = trimmed.last() {
+                        if last == b' ' || last == b'\t' {
+                            trimmed = &trimmed[..trimmed.len() - 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(lvl) = classify_level_token(trimmed) {
+                        return Some(lvl);
+                    }
+                    i = start + rel_end + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if b.is_ascii_alphabetic() {
+                let prev_is_sep = i == 0 || scan[i - 1] == b' ' || scan[i - 1] == b'\t';
+                let mut end = i + 1;
+                while end < scan.len() && scan[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                if prev_is_sep {
+                    let next_is_sep = end == scan.len()
+                        || scan[end] == b' '
+                        || scan[end] == b'\t'
+                        || scan[end] == b']';
+                    if next_is_sep && end - i >= 4 {
+                        if let Some(lvl) = classify_level_token(&scan[i..end]) {
+                            return Some(lvl);
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            i += 1;
+        }
+
+        None
     }
 }
 
@@ -64,32 +149,65 @@ pub struct SearchFilterOptions {
     pub max_results: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct LineTimestamp {
-    date: Option<String>,
-    time: String, // HH:MM:SS
+    date: Option<[u8; 10]>, // YYYY-MM-DD
+    time: [u8; 8],          // HH:MM:SS
 }
 
 impl LineTimestamp {
-    fn detect(line: &str) -> Option<Self> {
-        let caps = HEADER_TS_RE.captures(line)?;
-        let date = caps.get(1).map(|m| m.as_str().to_string());
-        let time = caps.get(2)?.as_str().to_string();
-        Some(Self { date, time })
-    }
+    fn detect_bytes(line: &[u8]) -> Option<Self> {
+        let s = if line.first() == Some(&b'[') {
+            &line[1..]
+        } else {
+            line
+        };
 
-    fn full_key(&self) -> String {
-        match &self.date {
-            Some(d) => format!("{d} {}", self.time),
-            None => self.time.clone(),
+        // Full date + time: YYYY-MM-DD[T ]HH:MM:SS
+        if s.len() >= 19
+            && is_4_digits(&s[0..4])
+            && s[4] == b'-'
+            && is_2_digits(&s[5..7])
+            && s[7] == b'-'
+            && is_2_digits(&s[8..10])
+            && (s[10] == b' ' || s[10] == b'T')
+            && is_2_digits(&s[11..13])
+            && s[13] == b':'
+            && is_2_digits(&s[14..16])
+            && s[16] == b':'
+            && is_2_digits(&s[17..19])
+        {
+            let mut date = [0u8; 10];
+            date.copy_from_slice(&s[0..10]);
+            let mut time = [0u8; 8];
+            time.copy_from_slice(&s[11..19]);
+            return Some(Self {
+                date: Some(date),
+                time,
+            });
         }
+
+        // Time-only header: HH:MM:SS
+        if s.len() >= 8
+            && is_2_digits(&s[0..2])
+            && s[2] == b':'
+            && is_2_digits(&s[3..5])
+            && s[5] == b':'
+            && is_2_digits(&s[6..8])
+        {
+            let mut time = [0u8; 8];
+            time.copy_from_slice(&s[0..8]);
+            return Some(Self { date: None, time });
+        }
+
+        None
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct TimeBound {
-    has_date: bool,
-    value: String,
+    date: Option<[u8; 10]>,
+    time: [u8; 8],
 }
 
 fn parse_time_bound(raw: &str, is_end: bool) -> Result<Option<TimeBound>, String> {
@@ -102,12 +220,21 @@ fn parse_time_bound(raw: &str, is_end: bool) -> Result<Option<TimeBound>, String
     let (date_opt, time_part) = match parts.as_slice() {
         [t] => (None, *t),
         [d, t] => {
-            if d.len() != 10 || d.as_bytes()[4] != b'-' || d.as_bytes()[7] != b'-' {
+            let db = d.as_bytes();
+            if db.len() != 10
+                || !is_4_digits(&db[0..4])
+                || db[4] != b'-'
+                || !is_2_digits(&db[5..7])
+                || db[7] != b'-'
+                || !is_2_digits(&db[8..10])
+            {
                 return Err(format!(
                     "时间格式无效: {trimmed}（示例：10:30 或 2026-11-19 10:30:00）"
                 ));
             }
-            (Some(*d), *t)
+            let mut date_arr = [0u8; 10];
+            date_arr.copy_from_slice(db);
+            (Some(date_arr), *t)
         }
         _ => {
             return Err(format!(
@@ -132,25 +259,27 @@ fn parse_time_bound(raw: &str, is_end: bool) -> Result<Option<TimeBound>, String
         }
     };
 
-    if !formatted_time
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == ':')
+    let tb = formatted_time.as_bytes();
+    if tb.len() != 8
+        || !is_2_digits(&tb[0..2])
+        || tb[2] != b':'
+        || !is_2_digits(&tb[3..5])
+        || tb[5] != b':'
+        || !is_2_digits(&tb[6..8])
     {
         return Err(format!("时间格式无效: {trimmed}"));
     }
 
-    Ok(Some(match date_opt {
-        Some(d) => TimeBound {
-            has_date: true,
-            value: format!("{d} {formatted_time}"),
-        },
-        None => TimeBound {
-            has_date: false,
-            value: formatted_time,
-        },
+    let mut time_arr = [0u8; 8];
+    time_arr.copy_from_slice(tb);
+
+    Ok(Some(TimeBound {
+        date: date_opt,
+        time: time_arr,
     }))
 }
 
+#[inline]
 fn matches_time_bounds(
     ts: Option<&LineTimestamp>,
     start: Option<&TimeBound>,
@@ -163,26 +292,43 @@ fn matches_time_bounds(
         return false;
     };
     if let Some(s) = start {
-        let lhs = if s.has_date && ts.date.is_some() {
-            ts.full_key()
-        } else {
-            ts.time.clone()
-        };
-        if lhs.as_str() < s.value.as_str() {
-            return false;
+        match (s.date, ts.date) {
+            (Some(sd), Some(td)) => {
+                if (td, ts.time) < (sd, s.time) {
+                    return false;
+                }
+            }
+            _ => {
+                if ts.time < s.time {
+                    return false;
+                }
+            }
         }
     }
     if let Some(e) = end {
-        let lhs = if e.has_date && ts.date.is_some() {
-            ts.full_key()
-        } else {
-            ts.time.clone()
-        };
-        if lhs.as_str() > e.value.as_str() {
-            return false;
+        match (e.date, ts.date) {
+            (Some(ed), Some(td)) => {
+                if (td, ts.time) > (ed, e.time) {
+                    return false;
+                }
+            }
+            _ => {
+                if ts.time > e.time {
+                    return false;
+                }
+            }
         }
     }
     true
+}
+
+/// Checks whether ASCII case folding is exact for all characters in `terms`
+/// (true for all ASCII letters/digits/punctuation and all caseless Unicode scripts such as CJK).
+fn is_ascii_case_fold_exact(terms: &[String]) -> bool {
+    terms.iter().all(|t| {
+        t.chars()
+            .all(|c| c.is_ascii() || (!c.is_uppercase() && !c.is_lowercase()))
+    })
 }
 
 /// Splits top-level `|` branches in a regex pattern (respecting `(...)`, `[...]`, and `\` escapes)
@@ -238,11 +384,17 @@ fn split_top_level_alternation(pattern: &str) -> Vec<String> {
     branches
 }
 
+enum MatcherEngine {
+    AhoCorasick(AhoCorasick),
+    Regex {
+        regex: Regex,
+        group_indices: Vec<usize>,
+    },
+}
+
 struct MultiTermMatcher {
-    regex: Regex,
+    engine: MatcherEngine,
     terms: Vec<String>,
-    /// Capture group indices (1-based) corresponding to each term, when multi-color is active
-    group_indices: Vec<usize>,
 }
 
 impl MultiTermMatcher {
@@ -261,21 +413,35 @@ impl MultiTermMatcher {
                 terms.push(query.to_string());
             }
 
+            if case_sensitive || is_ascii_case_fold_exact(&terms) {
+                let ac = AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(!case_sensitive)
+                    .match_kind(MatchKind::LeftmostFirst)
+                    .build(&terms)
+                    .map_err(|e| format!("构造搜索匹配器失败: {e}"))?;
+                return Ok(Self {
+                    engine: MatcherEngine::AhoCorasick(ac),
+                    terms,
+                });
+            }
+
             let combined = terms
                 .iter()
                 .map(|t| format!("({})", regex::escape(t)))
                 .collect::<Vec<_>>()
                 .join("|");
             let regex = RegexBuilder::new(&combined)
-                .case_insensitive(!case_sensitive)
+                .case_insensitive(true)
                 .size_limit(10 * 1024 * 1024)
                 .build()
                 .map_err(|e| format!("构造搜索匹配器失败: {e}"))?;
             let group_indices = (1..=terms.len()).collect();
             return Ok(Self {
-                regex,
+                engine: MatcherEngine::Regex {
+                    regex,
+                    group_indices,
+                },
                 terms,
-                group_indices,
             });
         }
 
@@ -306,9 +472,11 @@ impl MultiTermMatcher {
                 }
                 if group_indices.len() == branches.len() {
                     return Ok(Self {
-                        regex,
+                        engine: MatcherEngine::Regex {
+                            regex,
+                            group_indices,
+                        },
                         terms: branches,
-                        group_indices,
                     });
                 }
             }
@@ -320,17 +488,26 @@ impl MultiTermMatcher {
             .build()
             .map_err(|e| format!("无效的正则表达式: {e}"))?;
         Ok(Self {
-            regex,
+            engine: MatcherEngine::Regex {
+                regex,
+                group_indices: Vec::new(),
+            },
             terms: vec![query.to_string()],
-            group_indices: Vec::new(),
         })
     }
 
-    fn count_hits(&self, line: &str) -> usize {
-        self.regex
-            .find_iter(line)
-            .filter(|m| m.start() < m.end())
-            .count()
+    #[inline]
+    fn count_hits_bytes(&self, line: &[u8]) -> usize {
+        match &self.engine {
+            MatcherEngine::AhoCorasick(ac) => ac.find_iter(line).count(),
+            MatcherEngine::Regex { regex, .. } => {
+                let text = bytes_to_cow_str(line);
+                regex
+                    .find_iter(&text)
+                    .filter(|m| m.start() < m.end())
+                    .count()
+            }
+        }
     }
 
     fn find_utf16_spans(&self, line: &str) -> Vec<HighlightSpan> {
@@ -338,88 +515,139 @@ impl MultiTermMatcher {
         let mut last_byte = 0usize;
         let mut utf16_pos = 0usize;
 
-        if self.group_indices.len() <= 1 {
-            for m in self.regex.find_iter(line) {
-                if m.start() == m.end() {
-                    continue;
+        match &self.engine {
+            MatcherEngine::AhoCorasick(ac) => {
+                let bytes = line.as_bytes();
+                for m in ac.find_iter(bytes) {
+                    if m.start() == m.end() {
+                        continue;
+                    }
+                    // Ensure boundaries are valid UTF-8 char boundaries before slicing
+                    if !line.is_char_boundary(m.start()) || !line.is_char_boundary(m.end()) {
+                        continue;
+                    }
+                    utf16_pos += line[last_byte..m.start()].encode_utf16().count();
+                    let start_u16 = utf16_pos;
+                    let len_u16 = line[m.start()..m.end()].encode_utf16().count();
+                    utf16_pos += len_u16;
+                    last_byte = m.end();
+                    spans.push(HighlightSpan {
+                        start: start_u16,
+                        end: start_u16 + len_u16,
+                        color_index: m.pattern().as_usize() % COLOR_PALETTE_SIZE,
+                    });
                 }
-                utf16_pos += line[last_byte..m.start()].encode_utf16().count();
-                let start_u16 = utf16_pos;
-                let len_u16 = line[m.start()..m.end()].encode_utf16().count();
-                utf16_pos += len_u16;
-                last_byte = m.end();
-                spans.push(HighlightSpan {
-                    start: start_u16,
-                    end: start_u16 + len_u16,
-                    color_index: 0,
-                });
+                spans
             }
-            return spans;
+            MatcherEngine::Regex {
+                regex,
+                group_indices,
+            } => {
+                if group_indices.len() <= 1 {
+                    for m in regex.find_iter(line) {
+                        if m.start() == m.end() {
+                            continue;
+                        }
+                        utf16_pos += line[last_byte..m.start()].encode_utf16().count();
+                        let start_u16 = utf16_pos;
+                        let len_u16 = line[m.start()..m.end()].encode_utf16().count();
+                        utf16_pos += len_u16;
+                        last_byte = m.end();
+                        spans.push(HighlightSpan {
+                            start: start_u16,
+                            end: start_u16 + len_u16,
+                            color_index: 0,
+                        });
+                    }
+                    return spans;
+                }
+
+                for caps in regex.captures_iter(line) {
+                    let Some(m) = caps.get(0) else {
+                        continue;
+                    };
+                    if m.start() == m.end() {
+                        continue;
+                    }
+                    let color_index = group_indices
+                        .iter()
+                        .enumerate()
+                        .find_map(|(term_idx, &group_idx)| {
+                            caps.get(group_idx).map(|_| term_idx % COLOR_PALETTE_SIZE)
+                        })
+                        .unwrap_or(0);
+
+                    utf16_pos += line[last_byte..m.start()].encode_utf16().count();
+                    let start_u16 = utf16_pos;
+                    let len_u16 = line[m.start()..m.end()].encode_utf16().count();
+                    utf16_pos += len_u16;
+                    last_byte = m.end();
+                    spans.push(HighlightSpan {
+                        start: start_u16,
+                        end: start_u16 + len_u16,
+                        color_index,
+                    });
+                }
+
+                spans
+            }
         }
+    }
+}
 
-        for caps in self.regex.captures_iter(line) {
-            let Some(m) = caps.get(0) else {
-                continue;
-            };
-            if m.start() == m.end() {
-                continue;
-            }
-            let color_index = self
-                .group_indices
-                .iter()
-                .enumerate()
-                .find_map(|(term_idx, &group_idx)| {
-                    caps.get(group_idx).map(|_| term_idx % COLOR_PALETTE_SIZE)
-                })
-                .unwrap_or(0);
+enum ExcludeMatcher {
+    None,
+    AhoCorasick(AhoCorasick),
+    UnicodeLower(Vec<String>),
+}
 
-            utf16_pos += line[last_byte..m.start()].encode_utf16().count();
-            let start_u16 = utf16_pos;
-            let len_u16 = line[m.start()..m.end()].encode_utf16().count();
-            utf16_pos += len_u16;
-            last_byte = m.end();
-            spans.push(HighlightSpan {
-                start: start_u16,
-                end: start_u16 + len_u16,
-                color_index,
-            });
+impl ExcludeMatcher {
+    fn build(raw: Option<&str>, case_sensitive: bool) -> Result<Self, String> {
+        let Some(text) = raw else {
+            return Ok(Self::None);
+        };
+        let terms: Vec<String> = text
+            .split(|c| c == ',' || c == ';' || c == '|' || c == '\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if terms.is_empty() {
+            return Ok(Self::None);
         }
-
-        spans
+        if case_sensitive || is_ascii_case_fold_exact(&terms) {
+            let ac = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(!case_sensitive)
+                .build(&terms)
+                .map_err(|e| format!("构造排除词匹配器失败: {e}"))?;
+            Ok(Self::AhoCorasick(ac))
+        } else {
+            Ok(Self::UnicodeLower(
+                terms.into_iter().map(|t| t.to_lowercase()).collect(),
+            ))
+        }
     }
-}
 
-fn build_exclude_terms(raw: Option<&str>, case_sensitive: bool) -> Vec<String> {
-    let Some(text) = raw else {
-        return Vec::new();
-    };
-    text.split(|c| c == ',' || c == ';' || c == '|' || c == '\n')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if case_sensitive {
-                s.to_string()
-            } else {
-                s.to_lowercase()
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn is_excluded(&self, line: &[u8]) -> bool {
+        match self {
+            Self::None => false,
+            Self::AhoCorasick(ac) => ac.is_match(line),
+            Self::UnicodeLower(terms) => {
+                let lower = bytes_to_cow_str(line).to_lowercase();
+                terms.iter().any(|t| lower.contains(t.as_str()))
             }
-        })
-        .collect()
-}
-
-fn is_excluded(line: &str, exclude_terms: &[String], case_sensitive: bool) -> bool {
-    if exclude_terms.is_empty() {
-        return false;
-    }
-    if case_sensitive {
-        exclude_terms.iter().any(|t| line.contains(t.as_str()))
-    } else {
-        let lower = line.to_lowercase();
-        exclude_terms.iter().any(|t| lower.contains(t.as_str()))
+        }
     }
 }
 
-fn clean_line_bytes(buf: &[u8], is_first_line: bool) -> String {
-    let mut slice = buf;
+#[inline]
+fn strip_line_ending_and_bom(mut slice: &[u8], is_first_line: bool) -> &[u8] {
     if let Some(s) = slice.strip_suffix(b"\n") {
         slice = s;
     }
@@ -431,27 +659,85 @@ fn clean_line_bytes(buf: &[u8], is_first_line: bool) -> String {
             slice = s;
         }
     }
-    match std::str::from_utf8(slice) {
-        Ok(s) => s.to_string(),
-        Err(_) => String::from_utf8_lossy(slice).into_owned(),
+    slice
+}
+
+#[inline]
+fn bytes_to_cow_str(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
     }
 }
 
 fn cap_display_line(line: &str) -> String {
-    if line.chars().count() <= MAX_DISPLAY_CHARS {
+    if line.len() <= MAX_DISPLAY_CHARS || line.chars().count() <= MAX_DISPLAY_CHARS {
         return line.to_string();
     }
     let truncated: String = line.chars().take(MAX_DISPLAY_CHARS).collect();
     format!("{truncated}...")
 }
 
+/// Streams lines from a file in 512 KB chunks using SIMD `memchr`.
+/// Callback receives `(1-based line_number, cleaned_line_bytes)` and returns `Ok(false)` to stop early.
+fn stream_file_lines<F>(path: &Path, mut on_line: F) -> Result<(), String>
+where
+    F: FnMut(usize, &[u8]) -> Result<bool, String>,
+{
+    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
+    let mut chunk = vec![0u8; READ_BUF_SIZE];
+    let mut carry: Vec<u8> = Vec::with_capacity(4096);
+    let mut line_number = 0usize;
+
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("读取日志文件失败: {e}"))?;
+        if n == 0 {
+            if !carry.is_empty() {
+                line_number += 1;
+                let clean = strip_line_ending_and_bom(&carry, line_number == 1);
+                let _ = on_line(line_number, clean)?;
+                carry.clear();
+            }
+            break;
+        }
+
+        let buf = &chunk[..n];
+        let mut start = 0usize;
+
+        for pos in memchr::memchr_iter(b'\n', buf) {
+            line_number += 1;
+            let keep_going = if !carry.is_empty() {
+                carry.extend_from_slice(&buf[start..=pos]);
+                let clean = strip_line_ending_and_bom(&carry, line_number == 1);
+                let res = on_line(line_number, clean)?;
+                carry.clear();
+                res
+            } else {
+                let clean = strip_line_ending_and_bom(&buf[start..=pos], line_number == 1);
+                on_line(line_number, clean)?
+            };
+            start = pos + 1;
+            if !keep_going {
+                return Ok(());
+            }
+        }
+
+        if start < n {
+            carry.extend_from_slice(&buf[start..n]);
+        }
+    }
+
+    Ok(())
+}
+
 struct CompiledSearch {
     matcher: Option<MultiTermMatcher>,
     level: Option<LogLevel>,
-    exclude_terms: Vec<String>,
+    exclude: ExcludeMatcher,
     time_start: Option<TimeBound>,
     time_end: Option<TimeBound>,
-    case_sensitive: bool,
     cap: usize,
 }
 
@@ -467,8 +753,7 @@ impl CompiledSearch {
             )?)
         };
         let level = opts.level.as_deref().and_then(LogLevel::from_filter);
-        let exclude_terms =
-            build_exclude_terms(opts.exclude_query.as_deref(), opts.case_sensitive);
+        let exclude = ExcludeMatcher::build(opts.exclude_query.as_deref(), opts.case_sensitive)?;
         let time_start = opts
             .time_start
             .as_deref()
@@ -486,7 +771,7 @@ impl CompiledSearch {
             && level.is_none()
             && time_start.is_none()
             && time_end.is_none()
-            && exclude_terms.is_empty()
+            && exclude.is_empty()
         {
             return Err("请输入搜索关键字，或选择日志级别/时间范围进行筛选".to_string());
         }
@@ -500,10 +785,9 @@ impl CompiledSearch {
         Ok(Self {
             matcher,
             level,
-            exclude_terms,
+            exclude,
             time_start,
             time_end,
-            case_sensitive: opts.case_sensitive,
             cap,
         })
     }
@@ -515,52 +799,74 @@ impl CompiledSearch {
             .unwrap_or_default()
     }
 
-    fn match_hits_for_line(
+    #[inline]
+    fn match_hits_for_bytes(
         &self,
-        line: &str,
+        line: &[u8],
         inherited_level: &mut Option<LogLevel>,
         inherited_ts: &mut Option<LineTimestamp>,
     ) -> usize {
-        let detected_ts = LineTimestamp::detect(line);
-        let is_header = detected_ts.is_some();
-        if let Some(ts) = detected_ts {
-            *inherited_ts = Some(ts);
-            *inherited_level = LogLevel::detect_in_line(line);
-        } else if let Some(lvl) = LogLevel::detect_in_line(line) {
-            *inherited_level = Some(lvl);
-        }
+        let needs_level = self.level.is_some();
+        let needs_time = self.time_start.is_some() || self.time_end.is_some();
+        let needs_header = self.matcher.is_none();
 
-        if self.matcher.is_none() && !is_header {
-            return 0;
-        }
+        if needs_level || needs_time || needs_header {
+            let detected_ts = LineTimestamp::detect_bytes(line);
+            let is_header = detected_ts.is_some();
+            if let Some(ts) = detected_ts {
+                *inherited_ts = Some(ts);
+                if needs_level {
+                    *inherited_level = LogLevel::detect_bytes(line);
+                }
+            } else if needs_level {
+                if let Some(lvl) = LogLevel::detect_bytes(line) {
+                    *inherited_level = Some(lvl);
+                }
+            }
 
-        if let Some(target_lvl) = self.level {
-            if *inherited_level != Some(target_lvl) {
+            if needs_header && !is_header {
+                return 0;
+            }
+
+            if let Some(target_lvl) = self.level {
+                if *inherited_level != Some(target_lvl) {
+                    return 0;
+                }
+            }
+
+            if needs_time
+                && !matches_time_bounds(
+                    inherited_ts.as_ref(),
+                    self.time_start.as_ref(),
+                    self.time_end.as_ref(),
+                )
+            {
                 return 0;
             }
         }
 
-        if !matches_time_bounds(
-            inherited_ts.as_ref(),
-            self.time_start.as_ref(),
-            self.time_end.as_ref(),
-        ) {
-            return 0;
-        }
-
-        if is_excluded(line, &self.exclude_terms, self.case_sensitive) {
-            return 0;
-        }
-
-        match &self.matcher {
-            Some(m) => m.count_hits(line),
+        let hits = match &self.matcher {
+            Some(m) => {
+                let count = m.count_hits_bytes(line);
+                if count == 0 {
+                    return 0;
+                }
+                count
+            }
             None => 1,
+        };
+
+        if self.exclude.is_excluded(line) {
+            return 0;
         }
+
+        hits
     }
 
-    fn evaluate_line(
+    #[inline]
+    fn evaluate_line_bytes(
         &self,
-        line: &str,
+        line: &[u8],
         line_number: usize,
         inherited_level: &mut Option<LogLevel>,
         inherited_ts: &mut Option<LineTimestamp>,
@@ -569,12 +875,13 @@ impl CompiledSearch {
         matched_lines: &mut usize,
         truncated: &mut bool,
     ) {
-        let hit_count = self.match_hits_for_line(line, inherited_level, inherited_ts);
+        let hit_count = self.match_hits_for_bytes(line, inherited_level, inherited_ts);
         if hit_count > 0 {
             *total_matches += hit_count;
             *matched_lines += 1;
             if matches.len() < self.cap {
-                let display = cap_display_line(line);
+                let text = bytes_to_cow_str(line);
+                let display = cap_display_line(&text);
                 let ranges = self
                     .matcher
                     .as_ref()
@@ -599,11 +906,7 @@ pub fn search_log_file(
 ) -> Result<LogSearchResult, String> {
     let compiled = CompiledSearch::compile(query, opts)?;
     let start = Instant::now();
-    let file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut buf = Vec::with_capacity(1024);
 
-    let mut line_number = 0usize;
     let mut total_matches = 0usize;
     let mut matched_lines = 0usize;
     let mut matches = Vec::new();
@@ -611,18 +914,9 @@ pub fn search_log_file(
     let mut inherited_level = None;
     let mut inherited_ts = None;
 
-    loop {
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("读取日志文件失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        line_number += 1;
-        let line = clean_line_bytes(&buf, line_number == 1);
-        compiled.evaluate_line(
-            &line,
+    stream_file_lines(path, |line_number, line| {
+        compiled.evaluate_line_bytes(
+            line,
             line_number,
             &mut inherited_level,
             &mut inherited_ts,
@@ -631,7 +925,8 @@ pub fn search_log_file(
             &mut matched_lines,
             &mut truncated,
         );
-    }
+        Ok(true)
+    })?;
 
     Ok(LogSearchResult {
         query: query.to_string(),
@@ -661,12 +956,8 @@ pub fn search_raw_text(
 
     for (idx, raw_line) in raw_text.lines().enumerate() {
         let line_number = idx + 1;
-        let line = if line_number == 1 {
-            raw_line.trim_start_matches('\u{FEFF}')
-        } else {
-            raw_line
-        };
-        compiled.evaluate_line(
+        let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
+        compiled.evaluate_line_bytes(
             line,
             line_number,
             &mut inherited_level,
@@ -708,42 +999,99 @@ pub fn read_file_context(
     let start_line = safe_target.saturating_sub(before_lines).max(1);
     let end_line = safe_target.saturating_add(after_lines);
 
-    let file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut buf = Vec::with_capacity(1024);
+    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
+    let mut chunk = vec![0u8; READ_BUF_SIZE];
+    let mut carry: Vec<u8> = Vec::new();
 
-    let mut current_line = 0usize;
-    let mut lines = Vec::new();
+    let mut completed_lines = 0usize;
+    let mut lines = Vec::with_capacity(end_line.saturating_sub(start_line).saturating_add(1));
     let mut has_more_after = false;
 
-    loop {
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("读取日志上下文失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        current_line += 1;
-        if current_line < start_line {
-            continue;
-        }
-        if current_line > end_line {
-            has_more_after = true;
-            break;
-        }
-        let line = clean_line_bytes(&buf, current_line == 1);
-        let display = cap_display_line(&line);
+    let mut push_context_line = |line_number: usize, raw: &[u8]| {
+        let clean = strip_line_ending_and_bom(raw, line_number == 1);
+        let text = bytes_to_cow_str(clean);
+        let display = cap_display_line(&text);
         let ranges = matcher
             .as_ref()
             .map(|m| m.find_utf16_spans(&display))
             .unwrap_or_default();
         lines.push(LogContextLine {
-            line_number: current_line,
+            line_number,
             content: display,
-            is_target: current_line == safe_target,
+            is_target: line_number == safe_target,
             ranges,
         });
+    };
+
+    'outer: loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("读取日志上下文失败: {e}"))?;
+        if n == 0 {
+            if !carry.is_empty() {
+                completed_lines += 1;
+                if completed_lines >= start_line && completed_lines <= end_line {
+                    push_context_line(completed_lines, &carry);
+                } else if completed_lines > end_line {
+                    has_more_after = true;
+                }
+                carry.clear();
+            }
+            break;
+        }
+
+        if completed_lines >= end_line {
+            completed_lines += 1;
+            has_more_after = true;
+            break;
+        }
+
+        let buf = &chunk[..n];
+        let mut start = 0usize;
+
+        // Fast SIMD skip before reaching `start_line` (zero copy, zero allocation)
+        if completed_lines + 1 < start_line {
+            let mut reached_window = false;
+            for pos in memchr::memchr_iter(b'\n', buf) {
+                completed_lines += 1;
+                if completed_lines + 1 >= start_line {
+                    start = pos + 1;
+                    reached_window = true;
+                    break;
+                }
+            }
+            if !reached_window {
+                continue;
+            }
+        }
+
+        // Collect lines within [start_line..=end_line]
+        let window_start = start;
+        for rel_pos in memchr::memchr_iter(b'\n', &buf[window_start..]) {
+            let abs_pos = window_start + rel_pos;
+            completed_lines += 1;
+            if completed_lines > end_line {
+                has_more_after = true;
+                break 'outer;
+            }
+            if !carry.is_empty() {
+                carry.extend_from_slice(&buf[start..=abs_pos]);
+                push_context_line(completed_lines, &carry);
+                carry.clear();
+            } else {
+                push_context_line(completed_lines, &buf[start..=abs_pos]);
+            }
+            start = abs_pos + 1;
+        }
+
+        if start < n {
+            if completed_lines >= end_line {
+                completed_lines += 1;
+                has_more_after = true;
+                break;
+            }
+            carry.extend_from_slice(&buf[start..n]);
+        }
     }
 
     let actual_start = lines.first().map(|l| l.line_number).unwrap_or(start_line);
@@ -753,7 +1101,7 @@ pub fn read_file_context(
         target_line: safe_target,
         start_line: actual_start,
         end_line: actual_end,
-        total_lines: current_line,
+        total_lines: completed_lines,
         has_more_before: actual_start > 1,
         has_more_after,
         lines,
@@ -858,36 +1206,20 @@ pub fn export_filtered_log(
     let mut inherited_ts = None;
 
     if let Some(path) = file_path {
-        let file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let mut buf = Vec::with_capacity(1024);
-        let mut line_number = 0usize;
-        loop {
-            buf.clear();
-            let n = reader
-                .read_until(b'\n', &mut buf)
-                .map_err(|e| format!("读取日志文件失败: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            line_number += 1;
-            let line = clean_line_bytes(&buf, line_number == 1);
-            if compiled.match_hits_for_line(&line, &mut inherited_level, &mut inherited_ts) > 0 {
+        stream_file_lines(path, |line_number, line| {
+            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
                 matched_nums.push(line_number);
                 if matched_nums.len() >= 10_000 {
-                    break;
+                    return Ok(false);
                 }
             }
-        }
+            Ok(true)
+        })?;
     } else if let Some(text) = raw_text {
         for (idx, raw_line) in text.lines().enumerate() {
             let line_number = idx + 1;
-            let line = if line_number == 1 {
-                raw_line.trim_start_matches('\u{FEFF}')
-            } else {
-                raw_line
-            };
-            if compiled.match_hits_for_line(line, &mut inherited_level, &mut inherited_ts) > 0 {
+            let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
+            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
                 matched_nums.push(line_number);
                 if matched_nums.len() >= 10_000 {
                     break;
@@ -919,7 +1251,7 @@ pub fn export_filtered_log(
     let mut interval_idx = 0usize;
     let mut wrote_any_block = false;
 
-    let mut process_export_line = |line_number: usize, line: &str| -> Result<bool, String> {
+    let mut process_export_line = |line_number: usize, line_bytes: &[u8]| -> Result<bool, String> {
         while interval_idx < intervals.len() && line_number > intervals[interval_idx].1 {
             interval_idx += 1;
         }
@@ -938,7 +1270,8 @@ pub fn export_filtered_log(
                 }
                 wrote_any_block = true;
             }
-            writeln!(writer, "[L{line_number}] {line}")
+            let text = bytes_to_cow_str(line_bytes);
+            writeln!(writer, "[L{line_number}] {text}")
                 .map_err(|e| format!("写入导出文件失败: {e}"))?;
             exported_lines += 1;
         }
@@ -946,32 +1279,13 @@ pub fn export_filtered_log(
     };
 
     if let Some(path) = file_path {
-        let file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let mut buf = Vec::with_capacity(1024);
-        let mut line_number = 0usize;
-        loop {
-            buf.clear();
-            let n = reader
-                .read_until(b'\n', &mut buf)
-                .map_err(|e| format!("读取日志文件失败: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            line_number += 1;
-            let line = clean_line_bytes(&buf, line_number == 1);
-            if !process_export_line(line_number, &line)? {
-                break;
-            }
-        }
+        stream_file_lines(path, |line_number, line| {
+            process_export_line(line_number, line)
+        })?;
     } else if let Some(text) = raw_text {
         for (idx, raw_line) in text.lines().enumerate() {
             let line_number = idx + 1;
-            let line = if line_number == 1 {
-                raw_line.trim_start_matches('\u{FEFF}')
-            } else {
-                raw_line
-            };
+            let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
             if !process_export_line(line_number, line)? {
                 break;
             }
@@ -1128,6 +1442,27 @@ com.gov.chinatax.UnifiedFeignInvokeException: 查询不到经济事项 [5956]
         assert!(ctx.lines[2].is_target);
         assert_eq!(ctx.lines[2].line_number, 10);
         assert_eq!(ctx.lines[2].ranges.len(), 1);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn searches_file_and_reads_context_across_eof_without_trailing_newline() {
+        let tmp = env::temp_dir().join("log_pilot_eof_no_nl.log");
+        let content = "\u{FEFF}[2026-12-03 09:32:18.125] [svc] [I] first line\n[2026-12-03 09:32:19.000] [svc] [E] 直通报销入参 last line";
+        fs::write(&tmp, content).unwrap();
+
+        let res = search_log_file(&tmp, "直通报销入参", &SearchFilterOptions::default()).unwrap();
+        assert_eq!(res.matched_lines, 1);
+        assert_eq!(res.matches[0].line_number, 2);
+
+        let ctx = read_file_context(&tmp, 2, 1, 1, Some("直通报销入参"), false, false).unwrap();
+        assert_eq!(ctx.start_line, 1);
+        assert_eq!(ctx.end_line, 2);
+        assert!(!ctx.has_more_before);
+        assert!(!ctx.has_more_after);
+        assert_eq!(ctx.lines.len(), 2);
+        assert_eq!(ctx.lines[1].ranges.len(), 1);
 
         let _ = fs::remove_file(&tmp);
     }
