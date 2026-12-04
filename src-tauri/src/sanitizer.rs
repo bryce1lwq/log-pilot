@@ -7,7 +7,12 @@ struct RedactRule {
     regex: LazyLock<Regex>,
     replacement: &'static str,
 }
-
+// Bearer/JWT Token → [TOKEN_REDACTED]
+// 密钥/口令字段 → [SECRET_REDACTED]
+// 身份证号 → [ID_CARD_REDACTED]
+// 银行卡号 → [BANK_CARD_REDACTED]
+// 手机号 → [PHONE_REDACTED]
+// IP 地址 → [IP_REDACTED]
 static RULES: [RedactRule; 6] = [
     RedactRule {
         name: "Bearer/JWT Token",
@@ -81,6 +86,7 @@ mod tests {
     fn redacts_sensitive_fields_and_counts_hits() {
         let raw = "user phone=13812345678 id=35010219900101123X ip=10.20.30.40 Authorization: Bearer abc.def.ghi password=mySecret123";
         let result = sanitize_text(raw);
+        //脱敏规则
         assert!(result.sanitized_text.contains("[PHONE_REDACTED]"));
         assert!(result.sanitized_text.contains("[ID_CARD_REDACTED]"));
         assert!(result.sanitized_text.contains("[IP_REDACTED]"));

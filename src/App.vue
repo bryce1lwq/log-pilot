@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Settings,
   BookOpen,
@@ -10,6 +11,10 @@ import {
   RefreshCw,
   Check,
   Search,
+  Minus,
+  Square,
+  Copy,
+  X,
 } from "lucide-vue-next";
 import LogDropZone from "./components/LogDropZone.vue";
 import ErrorClusterList from "./components/ErrorClusterList.vue";
@@ -56,6 +61,42 @@ const config = ref<AppConfig>({
   theme: getInitialTheme(),
   customPrompt: "",
 });
+
+const isMac =
+  typeof navigator !== "undefined" &&
+  (/Mac/i.test(navigator.platform) || /Mac OS/i.test(navigator.userAgent));
+const isWindows =
+  typeof navigator !== "undefined" &&
+  (/Win/i.test(navigator.platform) || /Windows/i.test(navigator.userAgent));
+
+const isMaximized = ref(false);
+let unlistenResize: (() => void) | null = null;
+
+async function handleWindowMinimize() {
+  try {
+    await getCurrentWindow().minimize();
+  } catch (err) {
+    console.warn("window minimize unavailable:", err);
+  }
+}
+
+async function handleWindowToggleMaximize() {
+  try {
+    const win = getCurrentWindow();
+    await win.toggleMaximize();
+    isMaximized.value = await win.isMaximized();
+  } catch (err) {
+    console.warn("window toggleMaximize unavailable:", err);
+  }
+}
+
+async function handleWindowClose() {
+  try {
+    await getCurrentWindow().close();
+  } catch (err) {
+    console.warn("window close unavailable:", err);
+  }
+}
 
 const settingsOpen = ref(false);
 const casesOpen = ref(false);
@@ -190,11 +231,27 @@ onMounted(async () => {
   } catch (err) {
     console.warn("dragDrop listener unavailable in browser preview:", err);
   }
+  if (isWindows) {
+    try {
+      const win = getCurrentWindow();
+      isMaximized.value = await win.isMaximized();
+      unlistenResize = await win.onResized(async () => {
+        try {
+          isMaximized.value = await win.isMaximized();
+        } catch {
+          // ignore
+        }
+      });
+    } catch (err) {
+      console.warn("window state listener unavailable:", err);
+    }
+  }
 });
 
 onUnmounted(() => {
   document.removeEventListener("mousedown", handleDocMouseDown);
   if (unlistenDragDrop) unlistenDragDrop();
+  if (unlistenResize) unlistenResize();
 });
 
 async function handleSaveConfig(next: AppConfig) {
@@ -368,15 +425,17 @@ async function handleDeleteCase(caseId: string) {
   <div
     class="flex h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-150"
   >
-    <!-- Top Bar -->
+    <!-- Top Bar (Integrated macOS Overlay & Windows Frameless Titlebar) -->
     <header
-      class="flex h-12 shrink-0 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/90 px-4"
+      data-tauri-drag-region
+      class="flex h-11 shrink-0 select-none items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/90"
+      :class="[isMac ? 'pl-20' : 'pl-4', isWindows ? 'pr-0' : 'pr-4']"
     >
-      <div class="flex items-center gap-2.5">
+      <div class="pointer-events-none flex items-center gap-2">
         <div
-          class="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow"
+          class="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm"
         >
-          <Terminal class="h-4 w-4" />
+          <Terminal class="h-3.5 w-3.5" />
         </div>
         <div class="flex items-baseline gap-2">
           <span
@@ -384,8 +443,8 @@ async function handleDeleteCase(caseId: string) {
           >
             LogPilot
           </span>
-          <span class="text-[11px] text-slate-500 dark:text-slate-400">
-            Java 线上报错智能诊断助手 · Rust + Tauri v2
+          <span class="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
+            AI 日志报错诊断助手
           </span>
         </div>
       </div>
@@ -515,6 +574,38 @@ async function handleDeleteCase(caseId: string) {
           <Settings class="h-3.5 w-3.5" />
           设置
         </button>
+
+        <!-- Windows Native-Style Window Controls -->
+        <div
+          v-if="isWindows"
+          class="ml-2 flex h-11 items-stretch border-l border-slate-200 dark:border-slate-800"
+        >
+          <button
+            type="button"
+            title="最小化"
+            class="flex w-11 items-center justify-center text-slate-600 dark:text-slate-300 transition hover:bg-slate-200/80 dark:hover:bg-slate-800"
+            @click="handleWindowMinimize"
+          >
+            <Minus class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            :title="isMaximized ? '还原' : '最大化'"
+            class="flex w-11 items-center justify-center text-slate-600 dark:text-slate-300 transition hover:bg-slate-200/80 dark:hover:bg-slate-800"
+            @click="handleWindowToggleMaximize"
+          >
+            <Copy v-if="isMaximized" class="h-3 w-3" />
+            <Square v-else class="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            title="关闭"
+            class="flex w-11 items-center justify-center text-slate-600 dark:text-slate-300 transition hover:bg-rose-600 hover:text-white"
+            @click="handleWindowClose"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
       </div>
     </header>
 

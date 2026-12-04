@@ -12,13 +12,15 @@
   "app": {
     "windows": [
       {
-        "title": "LogPilot - Java 线上报错智能诊断助手",
+        "title": "LogPilot",
         "width": 1320,
         "height": 840,
         "minWidth": 1024,
         "minHeight": 680,
         "resizable": true,
-        "dragDropEnabled": true
+        "dragDropEnabled": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
