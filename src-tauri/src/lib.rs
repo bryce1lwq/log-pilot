@@ -9,9 +9,9 @@ mod sanitizer;
 mod store;
 
 use models::{
-    AppConfig, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, ExportLogResult, LlmModelsResult,
-    LlmTestResult, LogContextResult, LogScanResult, LogSearchResult, PreparedContext,
-    ScanProgressEvent, StreamChunkEvent,
+    AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, ExportLogResult,
+    LlmModelsResult, LlmTestResult, LogContextResult, LogScanResult, LogSearchResult,
+    PreparedContext, ScanProgressEvent, StreamChunkEvent,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -315,6 +315,30 @@ async fn start_ai_diagnosis(
 }
 
 #[tauri::command]
+async fn start_diagnosis_followup(
+    cluster: ErrorCluster,
+    context: PreparedContext,
+    history: Vec<ChatMessage>,
+    question: String,
+    config: AppConfig,
+    on_event: Channel<StreamChunkEvent>,
+) -> Result<(), String> {
+    let res =
+        llm_client::stream_diagnosis_followup(&config, &cluster, &context, &history, &question, |evt| {
+            let _ = on_event.send(evt);
+        })
+        .await;
+
+    if let Err(err) = res {
+        let _ = on_event.send(StreamChunkEvent::Error {
+            message: err.clone(),
+        });
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn list_cases(app: AppHandle) -> Result<Vec<DiagnosisCase>, String> {
     let dir = get_app_dir(&app)?;
     Ok(store::list_cases(&dir))
@@ -368,6 +392,7 @@ pub fn run() {
             list_llm_models,
             test_llm_connection,
             start_ai_diagnosis,
+            start_diagnosis_followup,
             list_cases,
             save_case,
             delete_case,

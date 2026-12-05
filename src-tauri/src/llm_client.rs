@@ -1,6 +1,6 @@
 use crate::models::{
-    AppConfig, ErrorCluster, LlmModelsResult, LlmTestResult, PreparedContext, SqlGuardReport,
-    StreamChunkEvent,
+    AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult, PreparedContext,
+    SqlGuardReport, StreamChunkEvent,
 };
 use futures_util::StreamExt;
 use regex::Regex;
@@ -483,37 +483,62 @@ pub async fn test_connection(config: &AppConfig) -> Result<LlmTestResult, String
     })
 }
 
-pub async fn stream_diagnose<F>(
-    config: &AppConfig,
+pub fn build_followup_messages(
     cluster: &ErrorCluster,
     ctx: &PreparedContext,
+    custom_prompt: &str,
+    history: &[ChatMessage],
+    question: &str,
+) -> Vec<serde_json::Value> {
+    let (base_system, base_user) = build_prompt(cluster, ctx, custom_prompt);
+    let system_prompt = format!(
+        "{base_system}\n\n【多轮追问规范】\n- 你正在围绕上述同一异常上下文进行多轮排障追问，请紧密承接之前的分析结论，直接给出针对性、可落地的增量答案，避免重复整篇首轮报告。\n- 若用户要求代码修复，请尽量基于已定位的本地 Java 源码 / Mapper XML 给出清晰的 ```diff 补丁与边界说明。\n- 若用户要求补充或改写排查 SQL，必须严格仅限 SELECT/WITH/SHOW/EXPLAIN/DESC 只读语句，放入 ```sql 代码块中。\n- 若用户要求改写回复话术，请按不同受众给出可直接复制的专业表达。"
+    );
+
+    let mut messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": base_user }),
+    ];
+
+    let max_history = 12usize;
+    let start_idx = history.len().saturating_sub(max_history);
+    for msg in &history[start_idx..] {
+        let content = msg.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let role = match msg.role.trim().to_ascii_lowercase().as_str() {
+            "assistant" => "assistant",
+            "user" => "user",
+            _ => continue,
+        };
+        messages.push(json!({ "role": role, "content": content }));
+    }
+
+    messages.push(json!({ "role": "user", "content": question.trim() }));
+    messages
+}
+
+pub async fn stream_chat_messages<F>(
+    config: &AppConfig,
+    messages: Vec<serde_json::Value>,
     mut emit: F,
 ) -> Result<(), String>
 where
     F: FnMut(StreamChunkEvent),
 {
-    // If no API key is configured and not pointing to local Ollama, run built-in offline demo stream
-    let is_local_ollama = is_local_endpoint(&config.api_base_url);
-    if config.api_key.trim().is_empty() && !is_local_ollama {
-        return run_offline_demo_stream(cluster, ctx, emit).await;
-    }
-
     let endpoint = resolve_chat_completions_endpoint(&config.api_base_url)?;
     let model = config.model_name.trim();
     if model.is_empty() {
         return Err("Model Name 不能为空，请在「设置」中填写模型名称".to_string());
     }
 
-    let (system_prompt, user_prompt) = build_prompt(cluster, ctx, &config.custom_prompt);
     let client = build_http_client(120)?;
 
     let mut payload = json!({
         "model": model,
         "stream": true,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
+        "messages": messages
     });
     if supports_custom_temperature(model) {
         payload["temperature"] = json!(0.2);
@@ -633,10 +658,247 @@ where
     Ok(())
 }
 
+async fn emit_offline_markdown<F>(demo_markdown: &str, mut emit: F) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let mut full_content = String::new();
+    let chars: Vec<char> = demo_markdown.chars().collect();
+    for chunk in chars.chunks(16) {
+        let piece: String = chunk.iter().collect();
+        full_content.push_str(&piece);
+        emit(StreamChunkEvent::Delta { content: piece });
+        tokio::time::sleep(Duration::from_millis(14)).await;
+    }
+
+    let sql_guard = verify_sql_read_only(&full_content);
+    emit(StreamChunkEvent::Done {
+        full_content,
+        sql_guard,
+    });
+    Ok(())
+}
+
+pub async fn stream_diagnose<F>(
+    config: &AppConfig,
+    cluster: &ErrorCluster,
+    ctx: &PreparedContext,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    // If no API key is configured and not pointing to local Ollama, run built-in offline demo stream
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return run_offline_demo_stream(cluster, ctx, emit).await;
+    }
+
+    let (system_prompt, user_prompt) = build_prompt(cluster, ctx, &config.custom_prompt);
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    stream_chat_messages(config, messages, emit).await
+}
+
+pub async fn stream_diagnosis_followup<F>(
+    config: &AppConfig,
+    cluster: &ErrorCluster,
+    ctx: &PreparedContext,
+    history: &[ChatMessage],
+    question: &str,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let trimmed_q = question.trim();
+    if trimmed_q.is_empty() {
+        return Err("追问内容不能为空".to_string());
+    }
+
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return run_offline_followup_demo_stream(cluster, ctx, trimmed_q, emit).await;
+    }
+
+    let messages =
+        build_followup_messages(cluster, ctx, &config.custom_prompt, history, trimmed_q);
+    stream_chat_messages(config, messages, emit).await
+}
+
+async fn run_offline_followup_demo_stream<F>(
+    cluster: &ErrorCluster,
+    ctx: &PreparedContext,
+    question: &str,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let lower = question.to_ascii_lowercase();
+    let target_class = cluster
+        .business_frame
+        .as_ref()
+        .map(|f| f.file_name.as_str())
+        .unwrap_or("ExpenseAuditService.java");
+    let target_method = cluster
+        .business_frame
+        .as_ref()
+        .map(|f| f.method_name.as_str())
+        .unwrap_or("checkBudget");
+    let target_line = cluster
+        .business_frame
+        .as_ref()
+        .and_then(|f| f.line_number)
+        .unwrap_or(42);
+    let table_name = ctx
+        .ddl_matches
+        .first()
+        .map(|d| d.table_name.as_str())
+        .unwrap_or("t_expense_budget");
+
+    let demo_markdown = if lower.contains("diff")
+        || question.contains("修复")
+        || question.contains("补丁")
+        || question.contains("代码")
+    {
+        format!(
+            r#"> 💡 **离线演示模式 — 代码修复 Diff 建议**
+
+### 最小侵入防御性修复补丁（`{target_class}` 第 {target_line} 行附近）
+
+```diff
+--- a/{target_class}
++++ b/{target_class}
+@@ -{target_line},6 +{target_line},13 @@
+ public void {target_method}(ExpenseBill bill) {{
+-    BigDecimal budgetLimit = budgetRepo.findLimit(bill.getDeptCode(), bill.getFiscalYear());
+-    if (bill.getAmount().compareTo(budgetLimit) > 0) {{
++    if (bill == null || bill.getAmount() == null) {{
++        throw new BizException("报销单据金额不能为空，请检查提交参数");
++    }}
++    BigDecimal budgetLimit = budgetRepo.findLimit(bill.getDeptCode(), bill.getFiscalYear());
++    if (budgetLimit == null) {{
++        log.warn("部门预算额度未配置, deptCode={{}}, fiscalYear={{}}", bill.getDeptCode(), bill.getFiscalYear());
++        throw new BizException("当前部门尚未配置年度预算额度，请联系财务管理员初始化后重试");
++    }}
++    if (bill.getAmount().compareTo(budgetLimit) > 0) {{
+         throw new BizException("报销金额超出部门剩余预算额度");
+     }}
+ }}
+```
+
+### 回归检查要点
+1. **异常类型转换**：将未捕获的系统级 `{}` 转为可预期业务异常，避免触发上游 Feign 重试与事务雪崩。
+2. **日志降噪**：缺失配置记录 `WARN` 并附带业务主键，便于后续检索复核。"#,
+            cluster.exception_type
+        )
+    } else if lower.contains("sql")
+        || question.contains("查询")
+        || question.contains("排查")
+        || question.contains("表")
+    {
+        format!(
+            r#"> 💡 **离线演示模式 — 深化只读核查 SQL**
+
+### 1. 按部门与状态聚合排查异常数据分布
+```sql
+SELECT dept_code,
+       status,
+       COUNT(*) AS total_cnt,
+       SUM(CASE WHEN budget_limit IS NULL THEN 1 ELSE 0 END) AS null_limit_cnt
+FROM {table_name}
+WHERE fiscal_year = 2026
+GROUP BY dept_code, status
+HAVING SUM(CASE WHEN budget_limit IS NULL THEN 1 ELSE 0 END) > 0
+ORDER BY null_limit_cnt DESC
+LIMIT 50;
+```
+
+### 2. 抽样查看最近更新的相关记录（兼容常规关系型数据库）
+```sql
+SELECT id, dept_code, fiscal_year, budget_limit, status, updated_at
+FROM {table_name}
+WHERE dept_code = ':dept_code'
+ORDER BY updated_at DESC
+LIMIT 20;
+```
+
+> 以上 SQL 均已通过只读安全护栏校验，可直接复制到只读从库核查。"#
+        )
+    } else if question.contains("话术")
+        || question.contains("客户")
+        || question.contains("回复")
+        || question.contains("交付")
+    {
+        format!(
+            r#"> 💡 **离线演示模式 — 多场景回复话术**
+
+### 给客户 / 业务经办人（温和通俗版）
+> 您好，刚刚我们已第一时间排查了您反馈的报错问题：目前定位到是该单据所属部门的年度预算基础配置尚未补全，系统在自动校验额度时触发了保护拦截。我们已同步给管理员核对并补齐配置，补齐后您重新提交单据即可正常通过，给您带来不便深表歉意。
+
+### 给现场实施 / 交付群（高效协同版）
+> 【定位同步】`{}`（日志出现 {} 次）已定位到 `{}` 第 {} 行，根因是 `{}` 表中对应部门缺少额度字段配置（`NULL`）。请现场先用核查 SQL 确认受影响部门并补齐基础数据，研发侧同步在下一补丁增加友好业务提示。
+
+### 给研发评审群（技术简明版）
+> `{}` `{}` L{} 未对 `budgetLimit` 判空导致 `{}`，建议补齐基础配置的同时增加空值防御校验与单测覆盖。"#,
+            cluster.exception_type,
+            cluster.count,
+            target_class,
+            target_line,
+            table_name,
+            target_class,
+            target_method,
+            target_line,
+            cluster.exception_type
+        )
+    } else if question.contains("单测")
+        || question.contains("测试")
+        || lower.contains("junit")
+        || lower.contains("test")
+    {
+        format!(
+            r#"> 💡 **离线演示模式 — 边界单元测试骨架**
+
+```java
+@Test
+void shouldThrowBizExceptionWhenBudgetLimitIsNull() {{
+    ExpenseBill bill = new ExpenseBill();
+    bill.setDeptCode("DEPT_001");
+    bill.setFiscalYear(2026);
+    bill.setAmount(new BigDecimal("1200.00"));
+
+    when(budgetRepo.findLimit("DEPT_001", 2026)).thenReturn(null);
+
+    BizException ex = assertThrows(BizException.class, () -> service.{target_method}(bill));
+    assertTrue(ex.getMessage().contains("尚未配置"));
+}}
+```
+
+建议再补充 2 条边界用例：`bill.getAmount() == null` 与 `amount.compareTo(budgetLimit) == 0`（刚好压线通过）。"#
+        )
+    } else {
+        format!(
+            r#"> 💡 **离线演示模式 — 追问解答**
+
+针对你的追问 **「{question}」**，结合当前 `{}`（位于 `{target_class}` 第 {target_line} 行，共出现 {} 次）：
+
+1. **优先核实方向**：建议点击顶部 `出现 {} 次` 或 `TraceId` 按钮跳至「日志关键字检索」，查看报错前 30 行的入参 JSON 与 SQL 绑定参数，确认触发空值/约束的具体业务单号。
+2. **关联表核查**：重点核对 `{table_name}` 中是否存在未初始化或状态失效记录。
+3. **接入真实大模型**：在右上角「设置」中填入 DeepSeek / OpenAI / 本地 Ollama 接口后，即可基于完整源码与 DDL 开展深度自由多轮对话。"#,
+            cluster.exception_type, cluster.count, cluster.count
+        )
+    };
+
+    emit_offline_markdown(&demo_markdown, emit).await
+}
+
 async fn run_offline_demo_stream<F>(
     cluster: &ErrorCluster,
     ctx: &PreparedContext,
-    mut emit: F,
+    emit: F,
 ) -> Result<(), String>
 where
     F: FnMut(StreamChunkEvent),
@@ -694,21 +956,7 @@ LIMIT 50;
         cluster.exception_type, cluster.count, target_loc, target_loc, table_name, target_loc
     );
 
-    let mut full_content = String::new();
-    let chars: Vec<char> = demo_markdown.chars().collect();
-    for chunk in chars.chunks(14) {
-        let piece: String = chunk.iter().collect();
-        full_content.push_str(&piece);
-        emit(StreamChunkEvent::Delta { content: piece });
-        tokio::time::sleep(Duration::from_millis(16)).await;
-    }
-
-    let sql_guard = verify_sql_read_only(&full_content);
-    emit(StreamChunkEvent::Done {
-        full_content,
-        sql_guard,
-    });
-    Ok(())
+    emit_offline_markdown(&demo_markdown, emit).await
 }
 
 #[cfg(test)]
@@ -887,6 +1135,25 @@ DELETE FROM t_expense_bill WHERE id = 1;
 
         let (custom_sys, _) = build_prompt(&cluster, &ctx, "  请仅输出根因和 PostgreSQL 查询语句  ");
         assert_eq!(custom_sys, "请仅输出根因和 PostgreSQL 查询语句");
+
+        let history = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "首轮诊断报告内容".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "   ".to_string(),
+            },
+        ];
+        let msgs = build_followup_messages(&cluster, &ctx, "", &history, "生成修复 diff");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "首轮诊断报告内容");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "生成修复 diff");
     }
 
     #[test]

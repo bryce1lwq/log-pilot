@@ -118,6 +118,20 @@ export interface PreparedContext {
   matchedProjects?: string[];
 }
 
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface DiagnosisFollowupTurn {
+  id: string;
+  question: string;
+  answer: string;
+  sqlGuard: SqlGuardReport | null;
+  streaming: boolean;
+  error?: string | null;
+}
+
 export type StreamChunkEvent =
   | { event: "delta"; data: { content: string } }
   | { event: "done"; data: { fullContent: string; sqlGuard: SqlGuardReport } }

@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
+  ChatMessage,
   DemoWorkspaceInfo,
   DiagnosisCase,
   ErrorCluster,
@@ -221,6 +222,26 @@ export async function startAiDiagnosis(
   return invoke("start_ai_diagnosis", {
     cluster,
     context,
+    config,
+    onEvent: channel,
+  });
+}
+
+export async function startDiagnosisFollowup(
+  cluster: ErrorCluster,
+  context: PreparedContext,
+  history: ChatMessage[],
+  question: string,
+  config: AppConfig,
+  onEvent: (evt: StreamChunkEvent) => void
+): Promise<void> {
+  const channel = new Channel<StreamChunkEvent>();
+  channel.onmessage = onEvent;
+  return invoke("start_diagnosis_followup", {
+    cluster,
+    context,
+    history,
+    question,
     config,
     onEvent: channel,
   });

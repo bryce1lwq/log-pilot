@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { marked } from "marked";
 import {
   ShieldCheck,
@@ -16,12 +16,50 @@ import {
   FolderGit2,
   ArrowUpRight,
   GitBranch,
+  Send,
+  MessageSquarePlus,
+  Trash2,
+  FileDiff,
+  MessageCircle,
+  FlaskConical,
 } from "lucide-vue-next";
 import type {
+  DiagnosisFollowupTurn,
   ErrorCluster,
   PreparedContext,
   SqlGuardReport,
 } from "../types";
+
+const QUICK_FOLLOWUPS = [
+  {
+    key: "diff",
+    label: "生成修复 Diff",
+    icon: "diff",
+    prompt:
+      "请基于已定位的本地 Java 源码和关联 Mapper XML，给出最小侵入的防御性修复代码 Diff（使用 ```diff 代码块），并说明需要重点回归验证的边界条件。",
+  },
+  {
+    key: "sql",
+    label: "深化只读 SQL",
+    icon: "sql",
+    prompt:
+      "请基于当前关联表 DDL，补充更精准的只读排查 SQL（仅限 SELECT），帮助统计受影响数据范围及核查异常脏数据。",
+  },
+  {
+    key: "reply",
+    label: "改写客户/现场话术",
+    icon: "reply",
+    prompt:
+      "请把本次问题的原因与临时处理方案改写为两个版本的话术：1）给客户/业务方的温和通俗版；2）给现场实施/交付群的高效协同版，方便直接复制发送。",
+  },
+  {
+    key: "test",
+    label: "补充单元测试",
+    icon: "test",
+    prompt:
+      "请针对出错的业务方法与空值/异常边界，补充一份 JUnit 单元测试骨架，覆盖触发本次报错的核心场景。",
+  },
+] as const;
 
 const props = defineProps<{
   cluster: ErrorCluster | null;
@@ -30,6 +68,8 @@ const props = defineProps<{
   diagnosing: boolean;
   markdownReport: string;
   sqlGuard: SqlGuardReport | null;
+  followups: DiagnosisFollowupTurn[];
+  followupLoading: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -37,23 +77,54 @@ const emit = defineEmits<{
   (e: "save-case"): void;
   (e: "inspect-in-search", cluster: ErrorCluster): void;
   (e: "track-trace-id", traceId: string): void;
+  (e: "ask-followup", question: string): void;
+  (e: "clear-followups"): void;
 }>();
 
 const activeTab = ref<"ai" | "code" | "ddl" | "stack">("ai");
 const showSanitizedDetail = ref(false);
-const copiedSqlIndex = ref<number | null>(null);
+const copiedSqlKey = ref<string | null>(null);
+const copiedTurnId = ref<string | null>(null);
 const savedHint = ref(false);
+const followupInput = ref("");
+const bodyScrollRef = ref<HTMLElement | null>(null);
+
+const canFollowup = computed(
+  () =>
+    Boolean(props.cluster) &&
+    Boolean(props.context) &&
+    Boolean(props.markdownReport.trim()) &&
+    !props.diagnosing &&
+    !props.preparing
+);
 
 const renderedHtml = computed(() => {
   if (!props.markdownReport) return "";
   return marked.parse(props.markdownReport, { async: false }) as string;
 });
 
-async function copyText(text: string, idx: number) {
+function renderMarkdown(md: string): string {
+  if (!md) return "";
+  return marked.parse(md, { async: false }) as string;
+}
+
+async function copySql(text: string, key: string) {
   await navigator.clipboard.writeText(text);
-  copiedSqlIndex.value = idx;
+  copiedSqlKey.value = key;
   setTimeout(() => {
-    copiedSqlIndex.value = null;
+    if (copiedSqlKey.value === key) {
+      copiedSqlKey.value = null;
+    }
+  }, 1500);
+}
+
+async function copyTurnAnswer(text: string, id: string) {
+  await navigator.clipboard.writeText(text);
+  copiedTurnId.value = id;
+  setTimeout(() => {
+    if (copiedTurnId.value === id) {
+      copiedTurnId.value = null;
+    }
   }, 1500);
 }
 
@@ -64,6 +135,37 @@ function handleSaveCase() {
     savedHint.value = false;
   }, 2000);
 }
+
+function submitFollowup(raw?: string) {
+  if (!canFollowup.value || props.followupLoading) return;
+  const question = (raw ?? followupInput.value).trim();
+  if (!question) return;
+  if (raw === undefined) {
+    followupInput.value = "";
+  }
+  activeTab.value = "ai";
+  emit("ask-followup", question);
+}
+
+function handleFollowupKeydown(e: KeyboardEvent) {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    submitFollowup();
+  }
+}
+
+watch(
+  () => props.followups.length,
+  async (nextLen, prevLen) => {
+    if (nextLen > prevLen && activeTab.value === "ai") {
+      await nextTick();
+      const el = bodyScrollRef.value;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      }
+    }
+  }
+);
 </script>
 
 <template>
@@ -239,7 +341,7 @@ function handleSaveCase() {
       </div>
 
       <!-- Body -->
-      <div class="flex-1 overflow-y-auto p-5">
+      <div ref="bodyScrollRef" class="flex-1 overflow-y-auto p-5">
         <div
           v-if="preparing"
           class="flex items-center justify-center py-16 text-xs text-slate-500 dark:text-slate-400"
@@ -290,15 +392,15 @@ function handleSaveCase() {
                 v-for="(sql, idx) in sqlGuard.safeSqls"
                 :key="idx"
                 class="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-white dark:bg-slate-950/70 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-slate-900"
-                @click="copyText(sql, idx)"
+                @click="copySql(sql, `main-${idx}`)"
               >
                 <Check
-                  v-if="copiedSqlIndex === idx"
+                  v-if="copiedSqlKey === `main-${idx}`"
                   class="h-3 w-3 text-emerald-600 dark:text-emerald-400"
                 />
                 <Copy v-else class="h-3 w-3" />
                 {{
-                  copiedSqlIndex === idx
+                  copiedSqlKey === `main-${idx}`
                     ? "已复制 SQL"
                     : `一键复制核查 SQL #${idx + 1}`
                 }}
@@ -319,11 +421,182 @@ function handleSaveCase() {
             </p>
           </div>
 
-          <div
-            v-else
-            class="markdown-body rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 p-5"
-            v-html="renderedHtml"
-          />
+          <template v-else>
+            <div
+              class="markdown-body rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 p-5"
+              v-html="renderedHtml"
+            />
+
+            <!-- Multi-turn Follow-up Conversation -->
+            <div v-if="canFollowup || followups.length > 0" class="space-y-3 pt-1">
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <MessageSquarePlus class="h-3.5 w-3.5 text-sky-500" />
+                  <span>继续追问 AI（已携带脱敏堆栈、源码、DDL 与本轮诊断结论）</span>
+                </div>
+                <button
+                  v-if="followups.length > 0 && !followupLoading"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200/70 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+                  @click="emit('clear-followups')"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  清空追问
+                </button>
+              </div>
+
+              <!-- Follow-up Turn History -->
+              <div v-if="followups.length > 0" class="space-y-3">
+                <div
+                  v-for="(turn, tIdx) in followups"
+                  :key="turn.id"
+                  class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60"
+                >
+                  <!-- User Question Header -->
+                  <div
+                    class="flex items-start justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 bg-sky-50/70 dark:bg-sky-500/10 px-4 py-2.5"
+                  >
+                    <div class="min-w-0 flex items-start gap-2 text-xs">
+                      <span
+                        class="mt-0.5 shrink-0 rounded bg-sky-600 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white"
+                      >
+                        Q{{ tIdx + 1 }}
+                      </span>
+                      <p class="whitespace-pre-wrap font-medium text-slate-800 dark:text-slate-100">
+                        {{ turn.question }}
+                      </p>
+                    </div>
+                    <button
+                      v-if="turn.answer && !turn.streaming"
+                      type="button"
+                      class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      @click="copyTurnAnswer(turn.answer, turn.id)"
+                    >
+                      <Check
+                        v-if="copiedTurnId === turn.id"
+                        class="h-3 w-3 text-emerald-500"
+                      />
+                      <Copy v-else class="h-3 w-3" />
+                      {{ copiedTurnId === turn.id ? "已复制" : "复制回复" }}
+                    </button>
+                  </div>
+
+                  <!-- Follow-up SQL Guard Bar -->
+                  <div
+                    v-if="turn.sqlGuard && turn.sqlGuard.totalSqlBlocks > 0"
+                    class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[11px]"
+                    :class="
+                      turn.sqlGuard.allReadOnly
+                        ? 'border-emerald-500/25 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    "
+                  >
+                    <span class="flex items-center gap-1.5 font-medium">
+                      <ShieldCheck v-if="turn.sqlGuard.allReadOnly" class="h-3.5 w-3.5" />
+                      <ShieldAlert v-else class="h-3.5 w-3.5" />
+                      {{
+                        turn.sqlGuard.allReadOnly
+                          ? `本轮 SQL 只读校验通过（${turn.sqlGuard.safeSqls.length} 条 SELECT）`
+                          : `本轮拦截了 ${turn.sqlGuard.blockedStatements.length} 条非只读 SQL`
+                      }}
+                    </span>
+                    <div
+                      v-if="turn.sqlGuard.safeSqls.length > 0"
+                      class="flex flex-wrap gap-1.5"
+                    >
+                      <button
+                        v-for="(sql, sIdx) in turn.sqlGuard.safeSqls"
+                        :key="sIdx"
+                        type="button"
+                        class="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-white dark:bg-slate-950/70 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-slate-900"
+                        @click="copySql(sql, `${turn.id}-${sIdx}`)"
+                      >
+                        <Check
+                          v-if="copiedSqlKey === `${turn.id}-${sIdx}`"
+                          class="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400"
+                        />
+                        <Copy v-else class="h-2.5 w-2.5" />
+                        {{
+                          copiedSqlKey === `${turn.id}-${sIdx}`
+                            ? "已复制"
+                            : `复制 SQL #${sIdx + 1}`
+                        }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Assistant Answer Body -->
+                  <div class="p-4">
+                    <div
+                      v-if="turn.error"
+                      class="rounded-lg border border-rose-500/35 bg-rose-50 dark:bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+                    >
+                      追问失败：{{ turn.error }}
+                    </div>
+                    <div
+                      v-else-if="turn.streaming && !turn.answer"
+                      class="flex items-center gap-2 py-2 text-xs text-slate-500 dark:text-slate-400"
+                    >
+                      <Loader2 class="h-3.5 w-3.5 animate-spin text-sky-500" />
+                      AI 正在结合上下文思考回复...
+                    </div>
+                    <div
+                      v-else
+                      class="markdown-body"
+                      v-html="renderMarkdown(turn.answer)"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Quick Follow-up Capsules & Free Input -->
+              <div
+                v-if="canFollowup"
+                class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3.5 space-y-2.5"
+              >
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="mr-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    快捷追问：
+                  </span>
+                  <button
+                    v-for="pill in QUICK_FOLLOWUPS"
+                    :key="pill.key"
+                    type="button"
+                    :disabled="followupLoading"
+                    class="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition hover:border-sky-500/60 hover:bg-sky-50 hover:text-sky-700 dark:hover:border-sky-500/50 dark:hover:bg-sky-500/15 dark:hover:text-sky-300 disabled:opacity-50"
+                    @click="submitFollowup(pill.prompt)"
+                  >
+                    <FileDiff v-if="pill.icon === 'diff'" class="h-3 w-3 text-sky-500" />
+                    <Database v-else-if="pill.icon === 'sql'" class="h-3 w-3 text-emerald-500" />
+                    <MessageCircle v-else-if="pill.icon === 'reply'" class="h-3 w-3 text-violet-500" />
+                    <FlaskConical v-else class="h-3 w-3 text-amber-500" />
+                    {{ pill.label }}
+                  </button>
+                </div>
+
+                <div class="flex items-end gap-2">
+                  <textarea
+                    v-model="followupInput"
+                    rows="2"
+                    :disabled="followupLoading"
+                    placeholder="输入追问内容（Enter 发送，Shift+Enter 换行），例如：把核查 SQL 改成 Oracle 方言并关联机构表..."
+                    class="flex-1 resize-none rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500/30 disabled:opacity-60"
+                    @keydown="handleFollowupKeydown"
+                  />
+                  <button
+                    type="button"
+                    :disabled="followupLoading || !followupInput.trim()"
+                    class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+                    @click="submitFollowup()"
+                  >
+                    <Loader2 v-if="followupLoading" class="h-3.5 w-3.5 animate-spin" />
+                    <Send v-else class="h-3.5 w-3.5" />
+                    {{ followupLoading ? "回复中" : "发送追问" }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
         </div>
 
         <!-- Tab: Code Snippets -->

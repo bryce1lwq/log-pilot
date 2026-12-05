@@ -40,6 +40,7 @@ import {
   scanLogFile,
   setupDemoWorkspace,
   startAiDiagnosis,
+  startDiagnosisFollowup,
 } from "./api/tauri";
 import {
   getPresetModelsForBaseUrl,
@@ -48,7 +49,9 @@ import {
 import { applyTheme, getInitialTheme, normalizeTheme } from "./utils/theme";
 import type {
   AppConfig,
+  ChatMessage,
   DiagnosisCase,
+  DiagnosisFollowupTurn,
   ErrorCluster,
   LogScanResult,
   PreparedContext,
@@ -239,6 +242,8 @@ const preparing = ref(false);
 const diagnosing = ref(false);
 const markdownReport = ref("");
 const sqlGuard = ref<SqlGuardReport | null>(null);
+const followupTurns = ref<DiagnosisFollowupTurn[]>([]);
+const followupLoading = ref(false);
 const toastMessage = ref<string | null>(null);
 
 let unlistenDragDrop: (() => void) | null = null;
@@ -430,6 +435,8 @@ async function handleScanFile(filePath: string) {
   preparedContext.value = null;
   markdownReport.value = "";
   sqlGuard.value = null;
+  followupTurns.value = [];
+  followupLoading.value = false;
   currentLogFilePath.value = filePath;
   currentRawLogText.value = null;
 
@@ -564,6 +571,8 @@ async function prepareClusterSelection(cluster: ErrorCluster) {
   preparedContext.value = null;
   markdownReport.value = "";
   sqlGuard.value = null;
+  followupTurns.value = [];
+  followupLoading.value = false;
   preparing.value = true;
   try {
     preparedContext.value = await prepareDiagnosisContext(
@@ -605,6 +614,8 @@ async function handleDiagnose() {
   diagnosing.value = true;
   markdownReport.value = "";
   sqlGuard.value = null;
+  followupTurns.value = [];
+  followupLoading.value = false;
 
   try {
     await startAiDiagnosis(
@@ -628,6 +639,79 @@ async function handleDiagnose() {
     diagnosing.value = false;
     showToast(`调用大模型失败：${String(err)}`);
   }
+}
+
+async function handleAskFollowup(question: string) {
+  if (
+    !selectedCluster.value ||
+    !preparedContext.value ||
+    !markdownReport.value.trim() ||
+    followupLoading.value
+  ) {
+    return;
+  }
+
+  const history: ChatMessage[] = [
+    { role: "assistant", content: markdownReport.value },
+  ];
+  for (const turn of followupTurns.value) {
+    if (turn.question.trim() && turn.answer.trim() && !turn.error) {
+      history.push({ role: "user", content: turn.question });
+      history.push({ role: "assistant", content: turn.answer });
+    }
+  }
+
+  const turnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  followupTurns.value.push({
+    id: turnId,
+    question,
+    answer: "",
+    sqlGuard: null,
+    streaming: true,
+    error: null,
+  });
+  const activeIdx = followupTurns.value.length - 1;
+  followupLoading.value = true;
+
+  try {
+    await startDiagnosisFollowup(
+      selectedCluster.value,
+      preparedContext.value,
+      history,
+      question,
+      config.value,
+      (evt) => {
+        const target = followupTurns.value[activeIdx];
+        if (!target || target.id !== turnId) return;
+        if (evt.event === "delta") {
+          target.answer += evt.data.content;
+        } else if (evt.event === "done") {
+          target.answer = evt.data.fullContent;
+          target.sqlGuard = evt.data.sqlGuard;
+          target.streaming = false;
+          followupLoading.value = false;
+        } else if (evt.event === "error") {
+          target.error = evt.data.message;
+          target.streaming = false;
+          followupLoading.value = false;
+          showToast(`AI 追问失败：${evt.data.message}`);
+        }
+      }
+    );
+  } catch (err) {
+    const target = followupTurns.value[activeIdx];
+    if (target && target.id === turnId) {
+      target.error = String(err);
+      target.streaming = false;
+    }
+    followupLoading.value = false;
+    showToast(`调用大模型追问失败：${String(err)}`);
+  }
+}
+
+function handleClearFollowups() {
+  if (followupLoading.value) return;
+  followupTurns.value = [];
 }
 
 function extractReportSummary(markdown: string): string {
@@ -660,7 +744,21 @@ function extractReplyTemplate(markdown: string): string {
 
 async function handleSaveCase() {
   if (!selectedCluster.value || !markdownReport.value) return;
-  const verifySql = sqlGuard.value?.safeSqls.join("\n\n") ?? "";
+  const completedFollowups = followupTurns.value.filter(
+    (t) => t.answer.trim() && !t.streaming && !t.error
+  );
+  const allSafeSqls = [
+    ...(sqlGuard.value?.safeSqls ?? []),
+    ...completedFollowups.flatMap((t) => t.sqlGuard?.safeSqls ?? []),
+  ];
+  const verifySql = Array.from(new Set(allSafeSqls)).join("\n\n");
+  const fullReport =
+    completedFollowups.length > 0
+      ? `${markdownReport.value}\n\n---\n\n## 多轮追问补充记录\n\n${completedFollowups
+          .map((t, idx) => `### 追问 ${idx + 1}：${t.question}\n\n${t.answer}`)
+          .join("\n\n---\n\n")}`
+      : markdownReport.value;
+
   const newCase: DiagnosisCase = {
     id: `case_${Date.now()}`,
     createdAt: new Date().toLocaleString("zh-CN"),
@@ -669,8 +767,8 @@ async function handleSaveCase() {
     summary: selectedCluster.value.message,
     rootCause: extractReportSummary(markdownReport.value),
     verifySql,
-    replyTemplate: extractReplyTemplate(markdownReport.value),
-    fullReport: markdownReport.value,
+    replyTemplate: extractReplyTemplate(fullReport),
+    fullReport,
     sanitizedStack: preparedContext.value?.sanitized.sanitizedText ?? "",
     note: "",
   };
@@ -1078,10 +1176,14 @@ async function handleDeleteCase(caseId: string) {
             :diagnosing="diagnosing"
             :markdown-report="markdownReport"
             :sql-guard="sqlGuard"
+            :followups="followupTurns"
+            :followup-loading="followupLoading"
             @diagnose="handleDiagnose"
             @save-case="handleSaveCase"
             @inspect-in-search="handleInspectClusterInSearch"
             @track-trace-id="handleTrackTraceIdInSearch"
+            @ask-followup="handleAskFollowup"
+            @clear-followups="handleClearFollowups"
           />
           <LogSearchPanel
             ref="logSearchPanelRef"
