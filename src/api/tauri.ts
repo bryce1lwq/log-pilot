@@ -15,6 +15,7 @@ import type {
   PreparedContext,
   ScanProgressEvent,
   StreamChunkEvent,
+  TraceTimelineSummary,
 } from "../types";
 
 export async function loadConfig(): Promise<AppConfig> {
@@ -242,6 +243,32 @@ export async function startDiagnosisFollowup(
     context,
     history,
     question,
+    config,
+    onEvent: channel,
+  });
+}
+
+export async function prepareTraceTimeline(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  traceId: string;
+}): Promise<TraceTimelineSummary> {
+  return invoke<TraceTimelineSummary>("prepare_trace_timeline", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    traceId: params.traceId,
+  });
+}
+
+export async function startTraceAiAnalysis(
+  summary: TraceTimelineSummary,
+  config: AppConfig,
+  onEvent: (evt: StreamChunkEvent) => void
+): Promise<void> {
+  const channel = new Channel<StreamChunkEvent>();
+  channel.onmessage = onEvent;
+  return invoke("start_trace_ai_analysis", {
+    summary,
     config,
     onEvent: channel,
   });

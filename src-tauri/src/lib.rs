@@ -11,7 +11,7 @@ mod store;
 use models::{
     AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, ExportLogResult,
     LlmModelsResult, LlmTestResult, LogContextResult, LogScanResult, LogSearchResult,
-    PreparedContext, ScanProgressEvent, StreamChunkEvent,
+    PreparedContext, ScanProgressEvent, StreamChunkEvent, TraceTimelineSummary,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -339,6 +339,42 @@ async fn start_diagnosis_followup(
 }
 
 #[tauri::command]
+async fn prepare_trace_timeline(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    trace_id: String,
+) -> Result<TraceTimelineSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        let in_path = file_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        log_searcher::extract_trace_timeline(in_path.as_deref(), raw_text.as_deref(), &trace_id)
+    })
+    .await
+    .map_err(|e| format!("抽取 TraceId 链路失败: {e}"))?
+}
+
+#[tauri::command]
+async fn start_trace_ai_analysis(
+    summary: TraceTimelineSummary,
+    config: AppConfig,
+    on_event: Channel<StreamChunkEvent>,
+) -> Result<(), String> {
+    let res = llm_client::stream_trace_analysis(&config, &summary, |evt| {
+        let _ = on_event.send(evt);
+    })
+    .await;
+
+    if let Err(err) = res {
+        let _ = on_event.send(StreamChunkEvent::Error {
+            message: err.clone(),
+        });
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn list_cases(app: AppHandle) -> Result<Vec<DiagnosisCase>, String> {
     let dir = get_app_dir(&app)?;
     Ok(store::list_cases(&dir))
@@ -393,6 +429,8 @@ pub fn run() {
             test_llm_connection,
             start_ai_diagnosis,
             start_diagnosis_followup,
+            prepare_trace_timeline,
+            start_trace_ai_analysis,
             list_cases,
             save_case,
             delete_case,

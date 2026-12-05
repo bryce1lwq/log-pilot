@@ -1,6 +1,6 @@
 use crate::models::{
     AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult, PreparedContext,
-    SqlGuardReport, StreamChunkEvent,
+    SqlGuardReport, StreamChunkEvent, TraceTimelineSummary,
 };
 use futures_util::StreamExt;
 use regex::Regex;
@@ -702,6 +702,136 @@ where
     stream_chat_messages(config, messages, emit).await
 }
 
+pub const TRACE_ANALYSIS_SYSTEM_PROMPT: &str = r#"你是资深 Java 分布式系统与微服务链路排障专家。
+请严格基于用户提供的同一 TraceId 下的【已脱敏完整请求时间线日志】（包含行号、时间戳、级别与关联堆栈），梳理该请求的完整执行过程并精准区分「第一推动力（源头故障）」与「次生级联报错」，严禁脱离日志内容编造不存在的类或数据。
+
+请使用清晰的中文 Markdown，按以下 4 个章节输出：
+## 1. 请求链路时间线还原
+按时间顺序列出关键节点（引用 `[L行号]` 与时间点）：入口请求与关键入参 → 正常处理环节 → 首次异常/告警点 → 后续级联报错与请求结束状态。
+
+## 2. 因果链条与根因定位（源头 vs 表象）
+- **第一推动力（真正根因）**：明确指出最先出错的环节、行号及直接原因。
+- **次生级联影响**：说明后续哪些报错/回滚是由源头问题触发的，避免排查走弯路。
+
+## 3. 只读核查 SQL（严格仅限 SELECT）
+如日志中出现业务表、单据号、部门/机构等线索，给出 1-2 条只读核查 SQL（放入 ```sql 代码块，严禁出现任何写操作）；若日志中无表线索可注明核查要点。
+
+## 4. 处置与防护建议
+给出针对性的临时恢复动作与代码/超时/熔断/兜底优化建议。"#;
+
+pub fn build_trace_analysis_prompt(summary: &TraceTimelineSummary) -> (String, String) {
+    let first_err = summary
+        .first_error_line
+        .map(|ln| format!("第 {ln} 行"))
+        .unwrap_or_else(|| "无显式 ERROR 标记".to_string());
+    let truncated_note = if summary.truncated {
+        "（链路较长，已按上限裁剪保留核心前序节点与堆栈）"
+    } else {
+        "（完整链路）"
+    };
+    let user_prompt = format!(
+        "### TraceId 链路概览\n- TraceId：`{}`\n- 时间跨度：{} ~ {}\n- 命中日志事件：共 {} 条（ERROR {} 条，WARN {} 条）{}\n- 首次异常行号：{}\n- 本地脱敏：已脱敏 {} 处敏感信息\n\n### 已脱敏请求链路时间线\n```text\n{}\n```\n",
+        summary.trace_id,
+        summary.first_timestamp,
+        summary.last_timestamp,
+        summary.total_events,
+        summary.error_events,
+        summary.warn_events,
+        truncated_note,
+        first_err,
+        summary.sanitized_hits,
+        summary.timeline_preview
+    );
+    (TRACE_ANALYSIS_SYSTEM_PROMPT.to_string(), user_prompt)
+}
+
+pub async fn stream_trace_analysis<F>(
+    config: &AppConfig,
+    summary: &TraceTimelineSummary,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return run_offline_trace_demo_stream(summary, emit).await;
+    }
+
+    let (system_prompt, user_prompt) = build_trace_analysis_prompt(summary);
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    stream_chat_messages(config, messages, emit).await
+}
+
+async fn run_offline_trace_demo_stream<F>(
+    summary: &TraceTimelineSummary,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let first_err = summary
+        .first_error_line
+        .map(|ln| format!("`L{ln}`"))
+        .unwrap_or_else(|| "链路末段".to_string());
+    let key_lines: Vec<String> = summary
+        .timeline_preview
+        .lines()
+        .filter(|l| l.starts_with("[L"))
+        .take(5)
+        .map(|l| {
+            let clipped: String = l.chars().take(120).collect();
+            format!("- `{clipped}`")
+        })
+        .collect();
+    let timeline_bullets = if key_lines.is_empty() {
+        "- （未提取到带行号的日志事件）".to_string()
+    } else {
+        key_lines.join("\n")
+    };
+
+    let demo_markdown = format!(
+        r#"> 💡 **当前为离线演示模式**（未配置 API Key 时自动启用；在右上角「设置」接入真实大模型即可对任意 TraceId 开展深度因果推理）。
+
+## 1. 请求链路时间线还原
+本条请求 `TraceId: {}` 跨越 **{} ~ {}**，共捕获 **{} 条**链路事件（含 **{} 条 ERROR**、**{} 条 WARN**），关键日志轨迹如下：
+{}
+
+## 2. 因果链条与根因定位（源头 vs 表象）
+- **第一推动力（源头故障）**：首次异常出现在 {}，通常由下游依赖超时、数据库约束冲突或核心配置缺失触发，导致后续流程拿到空对象或失败状态。
+- **次生级联影响**：在源头报错之后若出现 `FeignInvokeException`、事务回滚或外层 `NullPointerException`，均属于源头异常向上传播后的次生表现，排查应优先盯紧 {} 及其前序 10~20 行的入参日志。
+
+## 3. 只读核查 SQL（严格仅限 SELECT）
+```sql
+-- 按当前请求线索抽样核查关联单据状态与更新时间
+SELECT id, bill_no, status, updated_at
+FROM t_reimburse_bill
+WHERE bill_no = ':bill_no'
+ORDER BY updated_at DESC
+LIMIT 20;
+```
+
+## 4. 处置与防护建议
+1. **立即核对**：点击右上角「定位首次报错」直达 {}，核对前序业务入参与下游响应体。
+2. **链路加固**：为外部调用配置合理超时与降级兜底，对关键返回值显式判空并输出清晰业务错误码，避免级联堆栈掩盖真正根因。"#,
+        summary.trace_id,
+        summary.first_timestamp,
+        summary.last_timestamp,
+        summary.total_events,
+        summary.error_events,
+        summary.warn_events,
+        timeline_bullets,
+        first_err,
+        first_err,
+        first_err
+    );
+
+    emit_offline_markdown(&demo_markdown, emit).await
+}
+
 pub async fn stream_diagnosis_followup<F>(
     config: &AppConfig,
     cluster: &ErrorCluster,
@@ -1154,6 +1284,23 @@ DELETE FROM t_expense_bill WHERE id = 1;
         assert_eq!(msgs[2]["content"], "首轮诊断报告内容");
         assert_eq!(msgs[3]["role"], "user");
         assert_eq!(msgs[3]["content"], "生成修复 diff");
+
+        let trace_summary = TraceTimelineSummary {
+            trace_id: "req-112233".to_string(),
+            total_events: 4,
+            error_events: 2,
+            warn_events: 1,
+            first_timestamp: "2026-12-05 10:00:01".to_string(),
+            last_timestamp: "2026-12-05 10:00:02".to_string(),
+            first_error_line: Some(42),
+            sanitized_hits: 1,
+            truncated: false,
+            timeline_preview: "[L42] ERROR SocketTimeoutException".to_string(),
+        };
+        let (trace_sys, trace_user) = build_trace_analysis_prompt(&trace_summary);
+        assert!(trace_sys.contains("第一推动力"));
+        assert!(trace_user.contains("req-112233"));
+        assert!(trace_user.contains("第 42 行"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::models::{
     ExportLogResult, HighlightSpan, LogContextLine, LogContextResult, LogSearchMatch,
-    LogSearchResult,
+    LogSearchResult, TraceTimelineSummary,
 };
+use crate::sanitizer;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
@@ -1433,6 +1434,206 @@ pub fn export_filtered_log(
     write_intervals_export(file_path, raw_text, &matched_nums, safe_radius, output_path)
 }
 
+fn format_line_timestamp(ts: &LineTimestamp) -> String {
+    let time_str = std::str::from_utf8(&ts.time).unwrap_or("");
+    if let Some(date) = &ts.date {
+        let date_str = std::str::from_utf8(date).unwrap_or("");
+        format!("{date_str} {time_str}")
+    } else {
+        time_str.to_string()
+    }
+}
+
+fn truncate_trace_line(line: &str, max_chars: usize) -> String {
+    if line.len() <= max_chars || line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let truncated: String = line.chars().take(max_chars).collect();
+    format!("{truncated}...(已裁剪)")
+}
+
+pub fn extract_trace_timeline(
+    file_path: Option<&Path>,
+    raw_text: Option<&str>,
+    trace_id: &str,
+) -> Result<TraceTimelineSummary, String> {
+    const MAX_TRACE_EVENTS: usize = 60;
+    const MAX_CONT_LINES_PER_EVENT: usize = 24;
+    const MAX_LINE_CHARS: usize = 480;
+    const MAX_TOTAL_CHARS: usize = 16_000;
+
+    let trimmed_id = trace_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("TraceId 不能为空".to_string());
+    }
+
+    let matcher = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build([trimmed_id])
+        .map_err(|e| format!("构造 TraceId 匹配器失败: {e}"))?;
+
+    let mut total_events = 0usize;
+    let mut error_events = 0usize;
+    let mut warn_events = 0usize;
+    let mut first_timestamp = String::new();
+    let mut last_timestamp = String::new();
+    let mut first_error_line: Option<usize> = None;
+    let mut truncated = false;
+
+    let mut collected_events = 0usize;
+    let mut in_target_trace = false;
+    let mut current_event_capturing = false;
+    let mut current_cont_lines = 0usize;
+    let mut timeline_buf = String::new();
+    let mut total_chars = 0usize;
+
+    let mut append_line = |line_number: usize, text: &str, truncated_flag: &mut bool| {
+        if total_chars >= MAX_TOTAL_CHARS {
+            *truncated_flag = true;
+            return;
+        }
+        let clipped = truncate_trace_line(text, MAX_LINE_CHARS);
+        let entry = format!("[L{line_number}] {clipped}\n");
+        let entry_chars = entry.chars().count();
+        if total_chars + entry_chars > MAX_TOTAL_CHARS {
+            *truncated_flag = true;
+            return;
+        }
+        timeline_buf.push_str(&entry);
+        total_chars += entry_chars;
+    };
+
+    let mut process_line = |line_number: usize, line: &[u8]| -> Result<bool, String> {
+        let detected_ts = LineTimestamp::detect_bytes(line);
+        if let Some(ts) = detected_ts {
+            if matcher.is_match(line) {
+                total_events += 1;
+                in_target_trace = true;
+                current_cont_lines = 0;
+
+                let ts_str = format_line_timestamp(&ts);
+                if first_timestamp.is_empty() {
+                    first_timestamp = ts_str.clone();
+                }
+                last_timestamp = ts_str;
+
+                let lvl = LogLevel::detect_bytes(line);
+                if matches!(lvl, Some(LogLevel::Error)) {
+                    error_events += 1;
+                    if first_error_line.is_none() {
+                        first_error_line = Some(line_number);
+                    }
+                } else if matches!(lvl, Some(LogLevel::Warn)) {
+                    warn_events += 1;
+                }
+
+                if collected_events < MAX_TRACE_EVENTS {
+                    collected_events += 1;
+                    current_event_capturing = true;
+                    let text = bytes_to_cow_str(line);
+                    append_line(line_number, &text, &mut truncated);
+                } else {
+                    current_event_capturing = false;
+                    truncated = true;
+                }
+            } else {
+                in_target_trace = false;
+                current_event_capturing = false;
+            }
+            return Ok(true);
+        }
+
+        // Continuation line (stack frames, Caused by, multi-line SQL/JSON)
+        if in_target_trace {
+            if first_error_line.is_none()
+                && (line.windows(9).any(|w| w == b"Exception")
+                    || line.starts_with(b"Caused by:"))
+            {
+                first_error_line = Some(line_number);
+            }
+            if current_event_capturing {
+                if current_cont_lines < MAX_CONT_LINES_PER_EVENT {
+                    current_cont_lines += 1;
+                    let text = bytes_to_cow_str(line);
+                    append_line(line_number, &text, &mut truncated);
+                } else {
+                    truncated = true;
+                }
+            }
+            return Ok(true);
+        }
+
+        // Non-header standalone line directly containing the TraceId (e.g. pasted snippets)
+        if matcher.is_match(line) {
+            total_events += 1;
+            in_target_trace = true;
+            current_cont_lines = 0;
+            let lvl = LogLevel::detect_bytes(line);
+            if matches!(lvl, Some(LogLevel::Error)) {
+                error_events += 1;
+                if first_error_line.is_none() {
+                    first_error_line = Some(line_number);
+                }
+            } else if matches!(lvl, Some(LogLevel::Warn)) {
+                warn_events += 1;
+            }
+            if collected_events < MAX_TRACE_EVENTS {
+                collected_events += 1;
+                current_event_capturing = true;
+                let text = bytes_to_cow_str(line);
+                append_line(line_number, &text, &mut truncated);
+            } else {
+                current_event_capturing = false;
+                truncated = true;
+            }
+        }
+
+        Ok(true)
+    };
+
+    if let Some(path) = file_path {
+        stream_file_lines(path, |line_number, line| process_line(line_number, line))?;
+    } else if let Some(text) = raw_text {
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_number = idx + 1;
+            let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
+            if !process_line(line_number, line)? {
+                break;
+            }
+        }
+    } else {
+        return Err("当前没有可读取的日志来源".to_string());
+    }
+
+    if total_events == 0 {
+        return Err(format!(
+            "未在当前日志中找到与 TraceId「{trimmed_id}」相关的记录"
+        ));
+    }
+
+    let sanitized = sanitizer::sanitize_text(timeline_buf.trim_end());
+    Ok(TraceTimelineSummary {
+        trace_id: trimmed_id.to_string(),
+        total_events,
+        error_events,
+        warn_events,
+        first_timestamp: if first_timestamp.is_empty() {
+            "未知".to_string()
+        } else {
+            first_timestamp
+        },
+        last_timestamp: if last_timestamp.is_empty() {
+            "未知".to_string()
+        } else {
+            last_timestamp
+        },
+        first_error_line,
+        sanitized_hits: sanitized.total_hits,
+        truncated,
+        timeline_preview: sanitized.sanitized_text,
+    })
+}
+
 pub fn export_text_snippet(text: &str, output_path: &Path) -> Result<ExportLogResult, String> {
     if text.trim().is_empty() {
         return Err("导出内容为空".to_string());
@@ -1629,5 +1830,32 @@ com.gov.chinatax.UnifiedFeignInvokeException: 查询不到经济事项 [5956]
 
         let _ = fs::remove_file(&tmp_in);
         let _ = fs::remove_file(&tmp_out);
+    }
+
+    #[test]
+    fn extracts_trace_timeline_with_multiline_stacks_and_sanitization() {
+        let log = "\u{FEFF}2026-12-05 10:00:01.100 INFO [http-nio-1] traceId=req-11223344 开始处理报销单 phone=13812345678\r\n\
+2026-12-05 10:00:01.150 INFO [http-nio-2] traceId=req-other 其他请求日志\r\n\
+2026-12-05 10:00:01.300 WARN [http-nio-1] traceId=req-11223344 下游预算接口耗时较长\r\n\
+2026-12-05 10:00:02.400 ERROR [http-nio-1] traceId=req-11223344 调用预算冻结失败\r\n\
+java.net.SocketTimeoutException: Read timed out\r\n\
+\tat com.bosssoft.expense.client.BudgetFeignClient.freezeQuota(BudgetFeignClient.java:74)\r\n\
+2026-12-05 10:00:02.500 ERROR [http-nio-1] traceId=req-11223344 报销提交中断\r\n\
+java.lang.NullPointerException: budgetLimit is null\r\n\
+2026-12-05 10:00:02.600 INFO [http-nio-2] traceId=req-other 结束\r\n";
+
+        let summary = extract_trace_timeline(None, Some(log), "req-11223344").unwrap();
+        assert_eq!(summary.trace_id, "req-11223344");
+        assert_eq!(summary.total_events, 4);
+        assert_eq!(summary.error_events, 2);
+        assert_eq!(summary.warn_events, 1);
+        assert_eq!(summary.first_error_line, Some(4));
+        assert_eq!(summary.first_timestamp, "2026-12-05 10:00:01");
+        assert_eq!(summary.last_timestamp, "2026-12-05 10:00:02");
+        assert!(summary.sanitized_hits >= 1);
+        assert!(!summary.timeline_preview.contains("13812345678"));
+        assert!(summary.timeline_preview.contains("SocketTimeoutException"));
+        assert!(summary.timeline_preview.contains("BudgetFeignClient.java:74"));
+        assert!(!summary.timeline_preview.contains("req-other"));
     }
 }

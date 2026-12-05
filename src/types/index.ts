@@ -203,3 +203,16 @@ export interface ExportLogResult {
   matchedLines: number;
   fileSizeBytes: number;
 }
+
+export interface TraceTimelineSummary {
+  traceId: string;
+  totalEvents: number;
+  errorEvents: number;
+  warnEvents: number;
+  firstTimestamp: string;
+  lastTimestamp: string;
+  firstErrorLine: number | null;
+  sanitizedHits: number;
+  truncated: boolean;
+  timelinePreview: string;
+}

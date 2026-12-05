@@ -27,6 +27,7 @@ import DiagnosisPanel from "./components/DiagnosisPanel.vue";
 import LogSearchPanel from "./components/LogSearchPanel.vue";
 import SettingsModal from "./components/SettingsModal.vue";
 import CaseDrawer from "./components/CaseDrawer.vue";
+import TraceAnalysisDrawer from "./components/TraceAnalysisDrawer.vue";
 import {
   deleteCase,
   listCases,
@@ -35,12 +36,14 @@ import {
   parsePastedLog,
   pickLogFile,
   prepareDiagnosisContext,
+  prepareTraceTimeline,
   saveCase,
   saveConfig,
   scanLogFile,
   setupDemoWorkspace,
   startAiDiagnosis,
   startDiagnosisFollowup,
+  startTraceAiAnalysis,
 } from "./api/tauri";
 import {
   getPresetModelsForBaseUrl,
@@ -58,6 +61,7 @@ import type {
   ProjectProfile,
   ScanProgressEvent,
   SqlGuardReport,
+  TraceTimelineSummary,
 } from "./types";
 
 const config = ref<AppConfig>({
@@ -244,6 +248,16 @@ const markdownReport = ref("");
 const sqlGuard = ref<SqlGuardReport | null>(null);
 const followupTurns = ref<DiagnosisFollowupTurn[]>([]);
 const followupLoading = ref(false);
+
+const traceDrawerOpen = ref(false);
+const traceTargetId = ref("");
+const tracePreparing = ref(false);
+const traceAnalyzing = ref(false);
+const traceSummary = ref<TraceTimelineSummary | null>(null);
+const traceMarkdown = ref("");
+const traceSqlGuard = ref<SqlGuardReport | null>(null);
+const traceError = ref<string | null>(null);
+
 const toastMessage = ref<string | null>(null);
 
 let unlistenDragDrop: (() => void) | null = null;
@@ -607,6 +621,72 @@ async function handleTrackTraceIdInSearch(traceId: string) {
   workspaceMode.value = "search";
   await nextTick();
   await logSearchPanelRef.value?.searchByKeyword(trimmed);
+}
+
+async function runTraceAiStream(summary: TraceTimelineSummary) {
+  traceAnalyzing.value = true;
+  traceMarkdown.value = "";
+  traceSqlGuard.value = null;
+  traceError.value = null;
+  try {
+    await startTraceAiAnalysis(summary, config.value, (evt) => {
+      if (evt.event === "delta") {
+        traceMarkdown.value += evt.data.content;
+      } else if (evt.event === "done") {
+        traceMarkdown.value = evt.data.fullContent;
+        traceSqlGuard.value = evt.data.sqlGuard;
+        traceAnalyzing.value = false;
+      } else if (evt.event === "error") {
+        traceError.value = evt.data.message;
+        traceAnalyzing.value = false;
+        showToast(`TraceId 链路分析失败：${evt.data.message}`);
+      }
+    });
+  } catch (err) {
+    traceError.value = String(err);
+    traceAnalyzing.value = false;
+    showToast(`调用 TraceId 链路分析失败：${String(err)}`);
+  }
+}
+
+async function handleAnalyzeTrace(traceId: string) {
+  const trimmed = traceId.trim();
+  if (!trimmed) return;
+  traceTargetId.value = trimmed;
+  traceDrawerOpen.value = true;
+  tracePreparing.value = true;
+  traceAnalyzing.value = false;
+  traceSummary.value = null;
+  traceMarkdown.value = "";
+  traceSqlGuard.value = null;
+  traceError.value = null;
+
+  try {
+    const summary = await prepareTraceTimeline({
+      filePath: currentLogFilePath.value,
+      rawText: currentRawLogText.value,
+      traceId: trimmed,
+    });
+    traceSummary.value = summary;
+    tracePreparing.value = false;
+    await runTraceAiStream(summary);
+  } catch (err) {
+    tracePreparing.value = false;
+    traceError.value = String(err);
+    showToast(`抽取链路失败：${String(err)}`);
+  }
+}
+
+async function handleReanalyzeTrace() {
+  if (!traceSummary.value || traceAnalyzing.value) return;
+  await runTraceAiStream(traceSummary.value);
+}
+
+async function handleJumpFromTraceToLine(lineNumber: number) {
+  traceDrawerOpen.value = false;
+  workspaceMode.value = "search";
+  await nextTick();
+  await logSearchPanelRef.value?.jumpToLineNumber(lineNumber);
 }
 
 async function handleDiagnose() {
@@ -1192,6 +1272,7 @@ async function handleDeleteCase(caseId: string) {
             :raw-text="currentRawLogText"
             :file-name="scanResult?.fileName ?? null"
             @diagnose-snippet="handleDiagnoseSearchSnippet"
+            @analyze-trace="handleAnalyzeTrace"
             @toast="showToast"
           />
         </div>
@@ -1219,6 +1300,20 @@ async function handleDeleteCase(caseId: string) {
       @close="casesOpen = false"
       @update="handleUpdateCase"
       @delete="handleDeleteCase"
+    />
+
+    <TraceAnalysisDrawer
+      :open="traceDrawerOpen"
+      :trace-id="traceTargetId"
+      :preparing="tracePreparing"
+      :analyzing="traceAnalyzing"
+      :summary="traceSummary"
+      :markdown="traceMarkdown"
+      :sql-guard="traceSqlGuard"
+      :error="traceError"
+      @close="traceDrawerOpen = false"
+      @reanalyze="handleReanalyzeTrace"
+      @jump-line="handleJumpFromTraceToLine"
     />
   </div>
 </template>

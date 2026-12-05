@@ -321,3 +321,18 @@ pub struct ExportLogResult {
     pub matched_lines: usize,
     pub file_size_bytes: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceTimelineSummary {
+    pub trace_id: String,
+    pub total_events: usize,
+    pub error_events: usize,
+    pub warn_events: usize,
+    pub first_timestamp: String,
+    pub last_timestamp: String,
+    pub first_error_line: Option<usize>,
+    pub sanitized_hits: usize,
+    pub truncated: bool,
+    pub timeline_preview: String,
+}

@@ -119,6 +119,7 @@ const emit = defineEmits<{
       keyword: string;
     }
   ): void;
+  (e: "analyze-trace", traceId: string): void;
   (e: "toast", message: string): void;
 }>();
 
@@ -482,6 +483,7 @@ async function searchByKeyword(keyword: string) {
 defineExpose({
   inspectCluster,
   searchByKeyword,
+  jumpToLineNumber,
 });
 
 function handleContextMouseUp() {
@@ -1432,6 +1434,18 @@ onBeforeUnmount(() => {
               <span class="break-all">
                 追踪 TraceId: {{ detectedIdentifiers.traceId }}
               </span>
+            </button>
+
+            <!-- AI Trace Chain Causal Analysis Button -->
+            <button
+              v-if="detectedIdentifiers.traceId"
+              type="button"
+              :title="`抽取整条 TraceId 链路（含关联多行堆栈并本地脱敏），由 AI 还原时间线并定位源头根因`"
+              class="flex items-center gap-1 rounded-md bg-violet-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-sm transition hover:bg-violet-500"
+              @click="emit('analyze-trace', detectedIdentifiers.traceId)"
+            >
+              <Sparkles class="h-3 w-3 shrink-0" />
+              <span>AI 链路因果分析</span>
             </button>
 
             <!-- Auto-Detected Thread Tracking Button -->
