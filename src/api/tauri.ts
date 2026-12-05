@@ -78,6 +78,38 @@ export async function searchLogKeywords(params: {
   });
 }
 
+export async function loadLogLinesByNumbers(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  lineNumbers: number[];
+  highlightQuery?: string | null;
+  totalCount?: number | null;
+}): Promise<LogSearchResult> {
+  return invoke<LogSearchResult>("load_log_lines_by_numbers", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    lineNumbers: params.lineNumbers,
+    highlightQuery: params.highlightQuery ?? null,
+    totalCount: params.totalCount ?? null,
+  });
+}
+
+export async function exportLogLinesByNumbers(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  lineNumbers: number[];
+  contextRadius: number;
+  outputPath: string;
+}): Promise<ExportLogResult> {
+  return invoke<ExportLogResult>("export_log_lines_by_numbers", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    lineNumbers: params.lineNumbers,
+    contextRadius: params.contextRadius,
+    outputPath: params.outputPath,
+  });
+}
+
 export async function readLogContext(params: {
   filePath?: string | null;
   rawText?: string | null;

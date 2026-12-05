@@ -62,6 +62,55 @@ fn parse_pasted_log(
 }
 
 #[tauri::command]
+async fn load_log_lines_by_numbers(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    line_numbers: Vec<usize>,
+    highlight_query: Option<String>,
+    total_count: Option<usize>,
+) -> Result<LogSearchResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let in_path = file_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        log_searcher::load_lines_by_numbers(
+            in_path.as_deref(),
+            raw_text.as_deref(),
+            &line_numbers,
+            highlight_query.as_deref(),
+            total_count,
+        )
+    })
+    .await
+    .map_err(|e| format!("按行号加载日志失败: {e}"))?
+}
+
+#[tauri::command]
+async fn export_log_lines_by_numbers(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    line_numbers: Vec<usize>,
+    context_radius: usize,
+    output_path: String,
+) -> Result<ExportLogResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let in_path = file_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        let out_path = PathBuf::from(output_path);
+        log_searcher::export_lines_by_numbers(
+            in_path.as_deref(),
+            raw_text.as_deref(),
+            &line_numbers,
+            context_radius,
+            &out_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("导出异常日志失败: {e}"))?
+}
+
+#[tauri::command]
 async fn export_filtered_log(
     file_path: Option<String>,
     raw_text: Option<String>,
@@ -309,8 +358,10 @@ pub fn run() {
             scan_log_file,
             parse_pasted_log,
             search_log_keywords,
+            load_log_lines_by_numbers,
             read_log_context,
             export_filtered_log,
+            export_log_lines_by_numbers,
             export_log_snippet,
             prepare_diagnosis_context,
             get_default_prompt,

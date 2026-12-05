@@ -1189,52 +1189,109 @@ fn merge_line_intervals(matched_line_nums: &[usize], radius: usize) -> Vec<(usiz
     intervals
 }
 
-pub fn export_filtered_log(
+pub fn load_lines_by_numbers(
     file_path: Option<&Path>,
     raw_text: Option<&str>,
-    query: &str,
-    opts: &SearchFilterOptions,
-    context_radius: usize,
-    output_path: &Path,
-) -> Result<ExportLogResult, String> {
-    let compiled = CompiledSearch::compile(query, opts)?;
-    let safe_radius = context_radius.min(50);
+    line_numbers: &[usize],
+    highlight_query: Option<&str>,
+    total_count: Option<usize>,
+) -> Result<LogSearchResult, String> {
+    let start = Instant::now();
+    let mut targets: Vec<usize> = line_numbers.iter().copied().filter(|&n| n > 0).collect();
+    targets.sort_unstable();
+    targets.dedup();
 
-    // Pass 1: collect matched line numbers
-    let mut matched_nums: Vec<usize> = Vec::new();
-    let mut inherited_level = None;
-    let mut inherited_ts = None;
+    let matcher = highlight_query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .and_then(|q| MultiTermMatcher::build(q, false, false).ok());
+
+    let query_str = highlight_query
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let terms = matcher
+        .as_ref()
+        .map(|m| m.terms.clone())
+        .unwrap_or_default();
+
+    if targets.is_empty() {
+        return Ok(LogSearchResult {
+            query: query_str,
+            terms,
+            total_matches: total_count.unwrap_or(0),
+            matched_lines: total_count.unwrap_or(0),
+            truncated: false,
+            elapsed_ms: start.elapsed().as_millis(),
+            matches: Vec::new(),
+        });
+    }
+
+    let mut matches = Vec::with_capacity(targets.len());
+    let mut cursor = 0usize;
+
+    let mut collect_line = |line_number: usize, line_bytes: &[u8]| -> Result<bool, String> {
+        while cursor < targets.len() && targets[cursor] < line_number {
+            cursor += 1;
+        }
+        if cursor >= targets.len() {
+            return Ok(false);
+        }
+        if line_number == targets[cursor] {
+            let text = bytes_to_cow_str(line_bytes);
+            let display = cap_display_line(&text);
+            let ranges = matcher
+                .as_ref()
+                .map(|m| m.find_utf16_spans(&display))
+                .unwrap_or_default();
+            matches.push(LogSearchMatch {
+                line_number,
+                content: display,
+                ranges,
+            });
+            cursor += 1;
+            if cursor >= targets.len() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
 
     if let Some(path) = file_path {
-        stream_file_lines(path, |line_number, line| {
-            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
-                matched_nums.push(line_number);
-                if matched_nums.len() >= 10_000 {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })?;
+        stream_file_lines(path, |line_number, line| collect_line(line_number, line))?;
     } else if let Some(text) = raw_text {
         for (idx, raw_line) in text.lines().enumerate() {
             let line_number = idx + 1;
             let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
-            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
-                matched_nums.push(line_number);
-                if matched_nums.len() >= 10_000 {
-                    break;
-                }
+            if !collect_line(line_number, line)? {
+                break;
             }
         }
     } else {
-        return Err("当前没有可导出的日志来源".to_string());
+        return Err("当前没有可读取的日志来源".to_string());
     }
 
-    if matched_nums.is_empty() {
-        return Err("当前筛选条件无命中行，未生成导出文件".to_string());
-    }
+    let loaded = matches.len();
+    let reported_total = total_count.unwrap_or(loaded).max(loaded);
+    Ok(LogSearchResult {
+        query: query_str,
+        terms,
+        total_matches: reported_total,
+        matched_lines: reported_total,
+        truncated: reported_total > loaded,
+        elapsed_ms: start.elapsed().as_millis(),
+        matches,
+    })
+}
 
-    let intervals = merge_line_intervals(&matched_nums, safe_radius);
+fn write_intervals_export(
+    file_path: Option<&Path>,
+    raw_text: Option<&str>,
+    matched_nums: &[usize],
+    safe_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    let intervals = merge_line_intervals(matched_nums, safe_radius);
     let out_file =
         File::create(output_path).map_err(|e| format!("无法创建导出文件: {e}"))?;
     let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
@@ -1290,6 +1347,8 @@ pub fn export_filtered_log(
                 break;
             }
         }
+    } else {
+        return Err("当前没有可导出的日志来源".to_string());
     }
 
     writer
@@ -1307,6 +1366,71 @@ pub fn export_filtered_log(
         matched_lines: matched_nums.len(),
         file_size_bytes,
     })
+}
+
+pub fn export_lines_by_numbers(
+    file_path: Option<&Path>,
+    raw_text: Option<&str>,
+    line_numbers: &[usize],
+    context_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    let mut matched_nums: Vec<usize> = line_numbers.iter().copied().filter(|&n| n > 0).collect();
+    matched_nums.sort_unstable();
+    matched_nums.dedup();
+    if matched_nums.is_empty() {
+        return Err("当前异常聚类无有效行号可导出".to_string());
+    }
+    let safe_radius = context_radius.min(50);
+    write_intervals_export(file_path, raw_text, &matched_nums, safe_radius, output_path)
+}
+
+pub fn export_filtered_log(
+    file_path: Option<&Path>,
+    raw_text: Option<&str>,
+    query: &str,
+    opts: &SearchFilterOptions,
+    context_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    let compiled = CompiledSearch::compile(query, opts)?;
+    let safe_radius = context_radius.min(50);
+
+    // Pass 1: collect matched line numbers
+    let mut matched_nums: Vec<usize> = Vec::new();
+    let mut inherited_level = None;
+    let mut inherited_ts = None;
+
+    if let Some(path) = file_path {
+        stream_file_lines(path, |line_number, line| {
+            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
+                matched_nums.push(line_number);
+                if matched_nums.len() >= 10_000 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+    } else if let Some(text) = raw_text {
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_number = idx + 1;
+            let line = strip_line_ending_and_bom(raw_line.as_bytes(), line_number == 1);
+            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
+                matched_nums.push(line_number);
+                if matched_nums.len() >= 10_000 {
+                    break;
+                }
+            }
+        }
+    } else {
+        return Err("当前没有可导出的日志来源".to_string());
+    }
+
+    if matched_nums.is_empty() {
+        return Err("当前筛选条件无命中行，未生成导出文件".to_string());
+    }
+
+    write_intervals_export(file_path, raw_text, &matched_nums, safe_radius, output_path)
 }
 
 pub fn export_text_snippet(text: &str, output_path: &Path) -> Result<ExportLogResult, String> {
@@ -1465,5 +1589,45 @@ com.gov.chinatax.UnifiedFeignInvokeException: 查询不到经济事项 [5956]
         assert_eq!(ctx.lines[1].ranges.len(), 1);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn loads_and_exports_exact_lines_by_numbers() {
+        let tmp_in = env::temp_dir().join("log_pilot_lines_by_num_in.log");
+        let tmp_out = env::temp_dir().join("log_pilot_lines_by_num_out.log");
+        let content = "\u{FEFF}2026-12-05 09:00:01 INFO startup\r\n\
+2026-12-05 09:00:02 ERROR NullPointerException first\r\n\
+2026-12-05 09:00:03 INFO normal\r\n\
+2026-12-05 09:00:04 INFO normal2\r\n\
+2026-12-05 09:00:05 ERROR NullPointerException second\r\n\
+2026-12-05 09:00:06 INFO tail\r\n";
+        fs::write(&tmp_in, content).unwrap();
+
+        let loaded = load_lines_by_numbers(
+            Some(&tmp_in),
+            None,
+            &[5, 2, 2, 0],
+            Some("NullPointerException"),
+            Some(10),
+        )
+        .unwrap();
+        assert_eq!(loaded.matches.len(), 2);
+        assert_eq!(loaded.matches[0].line_number, 2);
+        assert_eq!(loaded.matches[1].line_number, 5);
+        assert_eq!(loaded.matches[0].ranges.len(), 1);
+        assert_eq!(loaded.matched_lines, 10);
+        assert!(loaded.truncated);
+
+        let exported =
+            export_lines_by_numbers(Some(&tmp_in), None, &[5, 2], 1, &tmp_out).unwrap();
+        assert_eq!(exported.matched_lines, 2);
+        // [1..=3] + [4..=6] merged to [1..=6] => 6 lines
+        assert_eq!(exported.exported_lines, 6);
+        let written = fs::read_to_string(&tmp_out).unwrap();
+        assert!(written.contains("[L2]"));
+        assert!(written.contains("[L5]"));
+
+        let _ = fs::remove_file(&tmp_in);
+        let _ = fs::remove_file(&tmp_out);
     }
 }

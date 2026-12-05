@@ -115,6 +115,8 @@ pub struct ErrorCluster {
     pub business_frame: Option<StackFrame>,
     pub frames: Vec<StackFrame>,
     pub raw_sample: String,
+    #[serde(default)]
+    pub occurrence_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

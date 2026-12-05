@@ -30,15 +30,19 @@ import {
   CornerDownRight,
   Download,
   Bookmark,
+  Layers,
 } from "lucide-vue-next";
 import {
   exportFilteredLog,
+  exportLogLinesByNumbers,
   exportLogSnippet,
+  loadLogLinesByNumbers,
   pickSaveLogPath,
   readLogContext,
   searchLogKeywords,
 } from "../api/tauri";
 import type {
+  ErrorCluster,
   HighlightSpan,
   LogContextResult,
   LogSearchResult,
@@ -59,6 +63,16 @@ interface SearchHistoryItem {
   excludeQuery: string;
   timeStart: string;
   timeEnd: string;
+}
+
+interface ClusterFocusState {
+  clusterId: string;
+  exceptionType: string;
+  shortException: string;
+  locationLabel: string;
+  totalCount: number;
+  occurrenceLines: number[];
+  highlightQuery: string;
 }
 
 const HISTORY_STORAGE_KEY = "logpilot-search-history-v1";
@@ -98,7 +112,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   (
     e: "diagnose-snippet",
-    payload: { snippetText: string; targetLine: number; keyword: string }
+    payload: {
+      snippetText: string;
+      targetLine: number;
+      startLine: number;
+      keyword: string;
+    }
   ): void;
   (e: "toast", message: string): void;
 }>();
@@ -119,6 +138,7 @@ const searching = ref(false);
 const exporting = ref(false);
 const searchError = ref<string | null>(null);
 const searchResult = ref<LogSearchResult | null>(null);
+const activeClusterFocus = ref<ClusterFocusState | null>(null);
 
 const selectedMatchIdx = ref<number>(-1);
 const inspectedLineNumber = ref<number | null>(null);
@@ -298,6 +318,7 @@ function formatHistoryLabel(item: SearchHistoryItem): string {
 }
 
 function applyHistoryItem(item: SearchHistoryItem) {
+  activeClusterFocus.value = null;
   query.value = item.query;
   caseSensitive.value = item.caseSensitive;
   useRegex.value = item.useRegex;
@@ -337,6 +358,7 @@ function handleSelectLevel(lvl: string) {
 }
 
 function trackIdentifier(term: string) {
+  activeClusterFocus.value = null;
   query.value = term;
   useRegex.value = false;
   caseSensitive.value = false;
@@ -345,6 +367,122 @@ function trackIdentifier(term: string) {
   selectedSelectionText.value = "";
   handleSearch();
 }
+
+function shortExceptionName(full: string): string {
+  const idx = full.lastIndexOf(".");
+  return idx >= 0 ? full.slice(idx + 1) : full;
+}
+
+function clearClusterFocus() {
+  activeClusterFocus.value = null;
+  searchResult.value = null;
+  searchError.value = null;
+  selectedMatchIdx.value = -1;
+  inspectedLineNumber.value = null;
+  currentContextTarget.value = null;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
+  contextResult.value = null;
+  contextError.value = null;
+}
+
+async function inspectCluster(cluster: ErrorCluster) {
+  if (!hasLogSource.value) {
+    searchError.value = "请先在左侧拖入日志文件、粘贴堆栈或加载演示样例";
+    return;
+  }
+
+  const shortExc = shortExceptionName(cluster.exceptionType);
+  const highlightQuery =
+    shortExc === "ApplicationErrorLog" || !shortExc.trim() ? "" : shortExc;
+  const locationLabel = cluster.businessFrame
+    ? `${cluster.businessFrame.fileName}:${cluster.businessFrame.lineNumber ?? "?"}`
+    : "";
+  const occurrenceLines = cluster.occurrenceLines ?? [];
+
+  // Option A: keep search box empty, show dedicated cluster focus banner, highlight exception name
+  query.value = "";
+  caseSensitive.value = false;
+  useRegex.value = false;
+  levelFilter.value = "";
+  excludeQuery.value = "";
+  timeStart.value = "";
+  timeEnd.value = "";
+  searchError.value = null;
+  contextError.value = null;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
+
+  if (occurrenceLines.length === 0) {
+    activeClusterFocus.value = null;
+    if (highlightQuery) {
+      query.value = highlightQuery;
+      await handleSearch();
+    } else {
+      searchError.value = "该异常聚类未记录原始日志行号，请尝试使用关键字检索";
+    }
+    return;
+  }
+
+  activeClusterFocus.value = {
+    clusterId: cluster.id,
+    exceptionType: cluster.exceptionType,
+    shortException: shortExc,
+    locationLabel,
+    totalCount: cluster.count,
+    occurrenceLines,
+    highlightQuery,
+  };
+
+  searching.value = true;
+  try {
+    const res = await loadLogLinesByNumbers({
+      filePath: props.filePath,
+      rawText: props.rawText,
+      lineNumbers: occurrenceLines,
+      highlightQuery: highlightQuery || null,
+      totalCount: cluster.count,
+    });
+    searchResult.value = res;
+    if (res.matches.length > 0) {
+      await selectMatch(0);
+    } else {
+      selectedMatchIdx.value = -1;
+      inspectedLineNumber.value = null;
+      currentContextTarget.value = null;
+      contextResult.value = null;
+    }
+  } catch (err) {
+    searchError.value = String(err);
+    searchResult.value = null;
+    selectedMatchIdx.value = -1;
+    inspectedLineNumber.value = null;
+    currentContextTarget.value = null;
+    contextResult.value = null;
+  } finally {
+    searching.value = false;
+  }
+}
+
+async function searchByKeyword(keyword: string) {
+  const trimmed = keyword.trim();
+  if (!trimmed) return;
+  activeClusterFocus.value = null;
+  query.value = trimmed;
+  useRegex.value = false;
+  caseSensitive.value = false;
+  levelFilter.value = "";
+  excludeQuery.value = "";
+  timeStart.value = "";
+  timeEnd.value = "";
+  selectedSelectionText.value = "";
+  await handleSearch();
+}
+
+defineExpose({
+  inspectCluster,
+  searchByKeyword,
+});
 
 function handleContextMouseUp() {
   const sel = window.getSelection();
@@ -443,6 +581,7 @@ async function jumpToLineNumber(targetLine: number) {
 watch(
   () => [props.filePath, props.rawText],
   () => {
+    activeClusterFocus.value = null;
     searchResult.value = null;
     searchError.value = null;
     selectedMatchIdx.value = -1;
@@ -506,6 +645,7 @@ async function handleSearch() {
   }
 
   searching.value = true;
+  activeClusterFocus.value = null;
   searchError.value = null;
   contextError.value = null;
   selectedSelectionText.value = "";
@@ -570,6 +710,7 @@ async function selectMatch(idx: number) {
 async function loadContext(targetLine: number, scrollToTarget: boolean) {
   contextLoading.value = true;
   contextError.value = null;
+  const clusterFocus = activeClusterFocus.value;
   try {
     const res = await readLogContext({
       filePath: props.filePath,
@@ -577,9 +718,11 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
       targetLine,
       beforeLines: beforeLines.value,
       afterLines: afterLines.value,
-      query: searchResult.value?.query ?? query.value,
-      caseSensitive: caseSensitive.value,
-      useRegex: useRegex.value,
+      query: clusterFocus
+        ? clusterFocus.highlightQuery || null
+        : (searchResult.value?.query ?? query.value),
+      caseSensitive: clusterFocus ? false : caseSensitive.value,
+      useRegex: clusterFocus ? false : useRegex.value,
     });
     contextResult.value = res;
     if (scrollToTarget) {
@@ -665,7 +808,9 @@ function handleDiagnoseContext() {
   emit("diagnose-snippet", {
     snippetText,
     targetLine,
+    startLine: lines[0].lineNumber,
     keyword:
+      activeClusterFocus.value?.shortException ||
       searchResult.value?.query ||
       levelFilter.value ||
       `L${targetLine}`,
@@ -681,24 +826,37 @@ function formatBytes(bytes: number): string {
 async function handleExportMatches() {
   if (!searchResult.value || searchResult.value.matchedLines === 0) return;
   const baseName = (props.fileName || "log").replace(/\.[^.]+$/, "");
-  const outputPath = await pickSaveLogPath(`${baseName}-filtered.log`);
+  const clusterFocus = activeClusterFocus.value;
+  const defaultFileName = clusterFocus
+    ? `${baseName}-${clusterFocus.shortException.replace(/[^A-Za-z0-9._-]/g, "_") || "cluster"}.log`
+    : `${baseName}-filtered.log`;
+  const outputPath = await pickSaveLogPath(defaultFileName);
   if (!outputPath) return;
 
   exporting.value = true;
   try {
-    const res = await exportFilteredLog({
-      filePath: props.filePath,
-      rawText: props.rawText,
-      query: searchResult.value.query,
-      caseSensitive: caseSensitive.value,
-      useRegex: useRegex.value,
-      level: levelFilter.value || null,
-      excludeQuery: excludeQuery.value.trim() || null,
-      timeStart: timeStart.value.trim() || null,
-      timeEnd: timeEnd.value.trim() || null,
-      contextRadius: 5,
-      outputPath,
-    });
+    const res =
+      clusterFocus && clusterFocus.occurrenceLines.length > 0
+        ? await exportLogLinesByNumbers({
+            filePath: props.filePath,
+            rawText: props.rawText,
+            lineNumbers: clusterFocus.occurrenceLines,
+            contextRadius: 5,
+            outputPath,
+          })
+        : await exportFilteredLog({
+            filePath: props.filePath,
+            rawText: props.rawText,
+            query: searchResult.value.query,
+            caseSensitive: caseSensitive.value,
+            useRegex: useRegex.value,
+            level: levelFilter.value || null,
+            excludeQuery: excludeQuery.value.trim() || null,
+            timeStart: timeStart.value.trim() || null,
+            timeEnd: timeEnd.value.trim() || null,
+            contextRadius: 5,
+            outputPath,
+          });
     emit(
       "toast",
       `已导出 ${res.exportedLines} 行精简日志（${formatBytes(res.fileSizeBytes)}）`
@@ -967,6 +1125,49 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <!-- Active Cluster Focus Banner (Option A: dedicated source pill while search box stays empty) -->
+      <div
+        v-if="activeClusterFocus"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-50/90 dark:bg-rose-500/10 px-3 py-1.5 text-[11px]"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-rose-800 dark:text-rose-200">
+          <Layers class="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+          <span class="font-medium">异常聚类精准定位：</span>
+          <span
+            class="max-w-[260px] truncate rounded bg-rose-100 dark:bg-rose-500/20 px-1.5 py-0.5 font-mono font-semibold text-rose-700 dark:text-rose-200"
+            :title="activeClusterFocus.exceptionType"
+          >
+            {{ activeClusterFocus.shortException }}
+          </span>
+          <span
+            v-if="activeClusterFocus.locationLabel"
+            class="rounded bg-white/80 dark:bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300"
+          >
+            {{ activeClusterFocus.locationLabel }}
+          </span>
+          <span class="text-rose-700/80 dark:text-rose-300/80">
+            共 {{ activeClusterFocus.totalCount }} 次
+          </span>
+          <span
+            v-if="activeClusterFocus.totalCount > activeClusterFocus.occurrenceLines.length"
+            class="rounded bg-amber-100 dark:bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300"
+          >
+            已加载前 {{ activeClusterFocus.occurrenceLines.length }} 条
+          </span>
+          <span class="hidden xl:inline text-[10px] text-rose-600/75 dark:text-rose-300/70">
+            · 输入关键字或切换筛选将切回全文检索
+          </span>
+        </div>
+        <button
+          type="button"
+          class="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300/80 dark:border-rose-500/35 bg-white/80 dark:bg-slate-900/60 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-200 transition hover:bg-rose-100 dark:hover:bg-rose-500/20"
+          @click="clearClusterFocus"
+        >
+          <X class="h-3 w-3" />
+          清除定位
+        </button>
+      </div>
+
       <!-- Row 4: Status / Multi-Color Legend / Export / Step Controls -->
       <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div
@@ -974,6 +1175,24 @@ onBeforeUnmount(() => {
         >
           <span v-if="!hasLogSource">
             请先在左侧选择日志文件、粘贴堆栈或点击「一键演示样例」
+          </span>
+          <span v-else-if="searchResult && activeClusterFocus">
+            已在
+            <span class="font-mono text-slate-700 dark:text-slate-200">{{
+              fileName || "当前日志"
+            }}</span>
+            中定位该聚类
+            <strong class="text-rose-600 dark:text-rose-300">{{
+              searchResult.matchedLines
+            }}</strong>
+            次报错 ·
+            <span class="font-mono">{{ searchResult.elapsedMs }} ms</span>
+            <span
+              v-if="searchResult.truncated"
+              class="ml-1.5 rounded bg-amber-100 dark:bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
+            >
+              列表展示前 {{ searchResult.matches.length }} 条
+            </span>
           </span>
           <span v-else-if="searchResult">
             在
@@ -1206,11 +1425,11 @@ onBeforeUnmount(() => {
               v-if="detectedIdentifiers.traceId"
               type="button"
               :title="`按 TraceId 串联完整请求链路：${detectedIdentifiers.traceId}`"
-              class="flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-50 dark:bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-500/20"
+              class="flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-50 dark:bg-violet-500/10 px-2 py-0.5 text-left text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-500/20"
               @click="trackIdentifier(detectedIdentifiers.traceId)"
             >
               <GitBranch class="h-3 w-3 shrink-0" />
-              <span class="max-w-[140px] truncate">
+              <span class="break-all">
                 追踪 TraceId: {{ detectedIdentifiers.traceId }}
               </span>
             </button>
@@ -1220,11 +1439,11 @@ onBeforeUnmount(() => {
               v-if="detectedIdentifiers.threadName"
               type="button"
               :title="`按线程名串联上下文日志：${detectedIdentifiers.threadName}`"
-              class="flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20"
+              class="flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-left text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20"
               @click="trackIdentifier(detectedIdentifiers.threadName)"
             >
               <Cpu class="h-3 w-3 shrink-0" />
-              <span class="max-w-[140px] truncate">
+              <span class="break-all">
                 追踪线程: {{ detectedIdentifiers.threadName }}
               </span>
             </button>

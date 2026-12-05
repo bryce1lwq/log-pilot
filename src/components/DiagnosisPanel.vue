@@ -14,6 +14,8 @@ import {
   Eye,
   EyeOff,
   FolderGit2,
+  ArrowUpRight,
+  GitBranch,
 } from "lucide-vue-next";
 import type {
   ErrorCluster,
@@ -33,6 +35,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "diagnose"): void;
   (e: "save-case"): void;
+  (e: "inspect-in-search", cluster: ErrorCluster): void;
+  (e: "track-trace-id", traceId: string): void;
 }>();
 
 const activeTab = ref<"ai" | "code" | "ddl" | "stack">("ai");
@@ -89,17 +93,30 @@ function handleSaveCase() {
               <h2 class="truncate text-sm font-bold text-slate-900 dark:text-slate-100">
                 {{ cluster.exceptionType }}
               </h2>
-              <span
-                class="rounded-full bg-rose-100 dark:bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300"
+              <button
+                type="button"
+                :title="`在日志关键字检索中查看全部 ${cluster.count} 次报错及上下文`"
+                class="group inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35"
+                @click="emit('inspect-in-search', cluster)"
               >
-                出现 {{ cluster.count }} 次
-              </span>
-              <span
+                <span>出现 {{ cluster.count }} 次</span>
+                <ArrowUpRight
+                  class="h-3 w-3 opacity-75 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
+                />
+              </button>
+              <button
                 v-if="cluster.sampleTraceId"
-                class="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
+                type="button"
+                :title="`在日志关键字检索中按 TraceId 追踪完整链路：${cluster.sampleTraceId}`"
+                class="group inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 transition hover:border-violet-400 hover:bg-violet-50 hover:text-violet-700 dark:hover:border-violet-500/60 dark:hover:bg-violet-500/15 dark:hover:text-violet-300"
+                @click="emit('track-trace-id', cluster.sampleTraceId)"
               >
-                TraceId: {{ cluster.sampleTraceId }}
-              </span>
+                <GitBranch class="h-3 w-3 shrink-0 opacity-75 group-hover:opacity-100" />
+                <span>TraceId: {{ cluster.sampleTraceId }}</span>
+                <ArrowUpRight
+                  class="h-3 w-3 opacity-65 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
+                />
+              </button>
             </div>
             <p class="mt-1 truncate text-xs text-slate-500 dark:text-slate-400">
               {{ cluster.message || cluster.fingerprint }}

@@ -867,6 +867,7 @@ DELETE FROM t_expense_bill WHERE id = 1;
             business_frame: None,
             frames: vec![],
             raw_sample: "java.lang.NullPointerException".to_string(),
+            occurrence_lines: vec![1, 5, 10],
         };
         let ctx = PreparedContext {
             sanitized: crate::models::SanitizeResult {

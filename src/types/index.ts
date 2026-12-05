@@ -43,6 +43,7 @@ export interface ErrorCluster {
   businessFrame: StackFrame | null;
   frames: StackFrame[];
   rawSample: string;
+  occurrenceLines?: number[];
 }
 
 export interface LogScanResult {

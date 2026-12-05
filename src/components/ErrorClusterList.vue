@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { AlertTriangle, Search, Clock, Zap } from "lucide-vue-next";
+import {
+  AlertTriangle,
+  Search,
+  Clock,
+  Zap,
+  ArrowUpRight,
+} from "lucide-vue-next";
 import type { ErrorCluster, LogScanResult } from "../types";
 
 const props = defineProps<{
@@ -10,6 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "select", cluster: ErrorCluster): void;
+  (e: "inspect-in-search", cluster: ErrorCluster): void;
 }>();
 
 const keyword = ref("");
@@ -93,26 +100,36 @@ function formatSize(bytes: number): string {
         未匹配到符合条件的异常聚类
       </div>
 
-      <button
+      <div
         v-for="cluster in filteredClusters"
         :key="cluster.id"
-        class="w-full rounded-xl border p-3 text-left transition"
+        role="button"
+        tabindex="0"
+        class="w-full cursor-pointer rounded-xl border p-3 text-left transition focus:outline-none focus:ring-1 focus:ring-sky-500/60"
         :class="
           selectedId === cluster.id
             ? 'border-sky-500 bg-sky-50/90 dark:border-sky-500/80 dark:bg-sky-500/10 shadow-sm'
             : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
         "
         @click="emit('select', cluster)"
+        @keydown.enter.self="emit('select', cluster)"
+        @keydown.space.prevent.self="emit('select', cluster)"
       >
         <div class="flex items-start justify-between gap-2">
           <span class="truncate text-xs font-semibold text-rose-600 dark:text-rose-300">
             {{ shortException(cluster.exceptionType) }}
           </span>
-          <span
-            class="shrink-0 rounded-full bg-rose-100 dark:bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300"
+          <button
+            type="button"
+            :title="`在日志关键字检索中查看这 ${cluster.count} 条报错及上下文`"
+            class="group/badge inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35"
+            @click.stop="emit('inspect-in-search', cluster)"
           >
-            ×{{ cluster.count }}
-          </span>
+            <span>×{{ cluster.count }}</span>
+            <ArrowUpRight
+              class="h-3 w-3 opacity-70 transition-transform group-hover/badge:translate-x-0.5 group-hover/badge:-translate-y-0.5 group-hover/badge:opacity-100"
+            />
+          </button>
         </div>
 
         <p
@@ -133,7 +150,7 @@ function formatSize(bytes: number): string {
           <Clock class="h-3 w-3" />
           <span class="truncate">{{ cluster.lastSeen }}</span>
         </div>
-      </button>
+      </div>
     </div>
   </div>
 </template>

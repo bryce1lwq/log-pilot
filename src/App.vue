@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -226,6 +226,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 const workspaceMode = ref<"diagnosis" | "search">("diagnosis");
 const currentLogFilePath = ref<string | null>(null);
 const currentRawLogText = ref<string | null>(null);
+const logSearchPanelRef = ref<InstanceType<typeof LogSearchPanel> | null>(null);
 
 const dragging = ref(false);
 const scanning = ref(false);
@@ -511,6 +512,7 @@ async function handleLoadDemo() {
 async function handleDiagnoseSearchSnippet(payload: {
   snippetText: string;
   targetLine: number;
+  startLine: number;
   keyword: string;
 }) {
   try {
@@ -521,7 +523,16 @@ async function handleDiagnoseSearchSnippet(payload: {
     );
     let cluster: ErrorCluster;
     if (parsed.clusters.length > 0) {
-      cluster = parsed.clusters[0];
+      const baseOffset = Math.max(0, payload.startLine - 1);
+      const rawCluster = parsed.clusters[0];
+      const mappedLines = (rawCluster.occurrenceLines ?? [])
+        .map((ln) => ln + baseOffset)
+        .filter((ln) => ln > 0);
+      cluster = {
+        ...rawCluster,
+        occurrenceLines:
+          mappedLines.length > 0 ? mappedLines : [payload.targetLine],
+      };
     } else {
       cluster = {
         id: `search_line_${payload.targetLine}_${Date.now()}`,
@@ -535,6 +546,7 @@ async function handleDiagnoseSearchSnippet(payload: {
         businessFrame: null,
         frames: [],
         rawSample: payload.snippetText,
+        occurrenceLines: [payload.targetLine],
       };
     }
     workspaceMode.value = "diagnosis";
@@ -547,8 +559,7 @@ async function handleDiagnoseSearchSnippet(payload: {
   }
 }
 
-async function handleSelectCluster(cluster: ErrorCluster) {
-  workspaceMode.value = "diagnosis";
+async function prepareClusterSelection(cluster: ErrorCluster) {
   selectedCluster.value = cluster;
   preparedContext.value = null;
   markdownReport.value = "";
@@ -564,6 +575,29 @@ async function handleSelectCluster(cluster: ErrorCluster) {
   } finally {
     preparing.value = false;
   }
+}
+
+async function handleSelectCluster(cluster: ErrorCluster) {
+  workspaceMode.value = "diagnosis";
+  await prepareClusterSelection(cluster);
+}
+
+async function handleInspectClusterInSearch(cluster: ErrorCluster) {
+  const needsContextSync = selectedCluster.value?.id !== cluster.id;
+  workspaceMode.value = "search";
+  if (needsContextSync) {
+    void prepareClusterSelection(cluster);
+  }
+  await nextTick();
+  await logSearchPanelRef.value?.inspectCluster(cluster);
+}
+
+async function handleTrackTraceIdInSearch(traceId: string) {
+  const trimmed = traceId.trim();
+  if (!trimmed) return;
+  workspaceMode.value = "search";
+  await nextTick();
+  await logSearchPanelRef.value?.searchByKeyword(trimmed);
 }
 
 async function handleDiagnose() {
@@ -964,6 +998,7 @@ async function handleDeleteCase(caseId: string) {
           :scan-result="scanResult"
           :selected-id="selectedCluster?.id ?? null"
           @select="handleSelectCluster"
+          @inspect-in-search="handleInspectClusterInSearch"
         />
       </aside>
 
@@ -1045,8 +1080,11 @@ async function handleDeleteCase(caseId: string) {
             :sql-guard="sqlGuard"
             @diagnose="handleDiagnose"
             @save-case="handleSaveCase"
+            @inspect-in-search="handleInspectClusterInSearch"
+            @track-trace-id="handleTrackTraceIdInSearch"
           />
           <LogSearchPanel
+            ref="logSearchPanelRef"
             v-show="workspaceMode === 'search'"
             :file-path="currentLogFilePath"
             :raw-text="currentRawLogText"

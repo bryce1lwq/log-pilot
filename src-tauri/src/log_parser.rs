@@ -12,6 +12,7 @@ use std::time::Instant;
 
 const READ_BUF_SIZE: usize = 512 * 1024;
 const HEADER_LEVEL_SCAN_LIMIT: usize = 320;
+const MAX_CLUSTER_OCCURRENCE_LINES: usize = 2000;
 
 static EXCEPTION_HINT_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::new(["Exception", "Error", "Throwable"]).unwrap()
@@ -43,6 +44,7 @@ enum HeaderLevel {
 
 #[derive(Default)]
 struct RawErrorEvent {
+    start_line: usize,
     timestamp: String,
     trace_id: Option<String>,
     is_error_level: bool,
@@ -284,6 +286,7 @@ where
                 total_lines += 1;
                 let line = strip_line_ending_and_bom(&carry, total_lines == 1);
                 process_line_bytes(
+                    total_lines,
                     line,
                     package_prefix,
                     &mut current_event,
@@ -305,6 +308,7 @@ where
                 bytes_read += carry.len() as u64;
                 let line = strip_line_ending_and_bom(&carry, total_lines == 1);
                 process_line_bytes(
+                    total_lines,
                     line,
                     package_prefix,
                     &mut current_event,
@@ -317,6 +321,7 @@ where
                 bytes_read += raw.len() as u64;
                 let line = strip_line_ending_and_bom(raw, total_lines == 1);
                 process_line_bytes(
+                    total_lines,
                     line,
                     package_prefix,
                     &mut current_event,
@@ -386,6 +391,7 @@ pub fn parse_raw_text(
         total_lines += 1;
         let line = strip_line_ending_and_bom(raw_line.as_bytes(), total_lines == 1);
         process_line_bytes(
+            total_lines,
             line,
             package_prefix,
             &mut current_event,
@@ -418,6 +424,7 @@ pub fn parse_raw_text(
 }
 
 fn process_line_bytes(
+    line_number: usize,
     line: &[u8],
     package_prefix: &str,
     current_event: &mut RawErrorEvent,
@@ -433,6 +440,7 @@ fn process_line_bytes(
         let is_error_level = matches!(level, Some(HeaderLevel::Error));
         if is_error_level || EXCEPTION_WORD_FINDER.find(line).is_some() {
             let line_str = bytes_to_cow_str(line);
+            current_event.start_line = line_number;
             current_event.timestamp = String::from_utf8_lossy(ts_bytes).into_owned();
             current_event.is_error_level = is_error_level;
             current_event.trace_id = extract_trace_id(&line_str);
@@ -484,6 +492,7 @@ fn process_line_bytes(
     let matched = (has_exc_hint && EXCEPTION_HEADER_RE.is_match(&line_str))
         || (is_at_frame && STACK_FRAME_RE.is_match(&line_str));
     if matched {
+        current_event.start_line = line_number;
         current_event.timestamp = "实时粘贴".to_string();
         current_event.is_error_level = false;
         current_event.trace_id = extract_trace_id(&line_str);
@@ -621,6 +630,11 @@ fn flush_event(
         .entry(fingerprint.clone())
         .and_modify(|cluster| {
             cluster.count += 1;
+            if event.start_line > 0
+                && cluster.occurrence_lines.len() < MAX_CLUSTER_OCCURRENCE_LINES
+            {
+                cluster.occurrence_lines.push(event.start_line);
+            }
             if ts > cluster.last_seen {
                 cluster.last_seen = ts.clone();
             }
@@ -651,6 +665,11 @@ fn flush_event(
                 business_frame,
                 frames: filtered_frames,
                 raw_sample,
+                occurrence_lines: if event.start_line > 0 {
+                    vec![event.start_line]
+                } else {
+                    Vec::new()
+                },
             }
         });
 }
@@ -698,6 +717,7 @@ java.lang.NullPointerException: Cannot invoke "java.math.BigDecimal.compareTo(ja
         assert_eq!(res.clusters.len(), 1);
         let c = &res.clusters[0];
         assert_eq!(c.count, 2);
+        assert_eq!(c.occurrence_lines, vec![2, 8]);
         assert_eq!(c.exception_type, "java.lang.NullPointerException");
         assert_eq!(c.sample_trace_id.as_deref(), Some("tr-998877"));
         let bf = c.business_frame.as_ref().expect("should find business frame");
@@ -723,6 +743,7 @@ com.bosssoft.expense.FeignInvokeException: 劳务费不能重复报销\r\n\
         assert_eq!(res.total_error_events, 1);
         assert_eq!(res.clusters.len(), 1);
         let c = &res.clusters[0];
+        assert_eq!(c.occurrence_lines, vec![2]);
         assert_eq!(c.first_seen, "2026-12-03 09:32:18.663");
         assert_eq!(c.last_seen, "2026-12-03 09:32:18.663");
         assert_eq!(c.sample_trace_id.as_deref(), Some("1d0656e3bc6147c8"));
