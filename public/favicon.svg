@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#0D9488"/>
+  <path d="M36 18 H84 L106 40 V104 A6 6 0 0 1 100 110 H36 A6 6 0 0 1 30 104 V24 A6 6 0 0 1 36 18 Z" fill="#FFFFFF"/>
+  <path d="M84 18 V34 A6 6 0 0 0 90 40 H106 Z" fill="#99F6E4"/>
+  <rect x="16" y="28" width="64" height="28" rx="8" fill="#0F172A"/>
+  <path d="M26.5 35.5 V48.5 H35.5" fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="42" y="35.5" width="11" height="13" rx="5.5" fill="none" stroke="#FFFFFF" stroke-width="3.5"/>
+  <path d="M69.8 38.8 C69 36.8 67.3 35.5 64.9 35.5 C61.7 35.5 59.7 38 59.7 42 C59.7 46 61.7 48.5 64.9 48.5 C68 48.5 70.1 46.5 70.1 43.2 V42.2 H65.4" fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="46" y1="66" x2="46" y2="98" stroke="#CBD5E1" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="46" cy="68" r="4.5" fill="#0EA5E9"/>
+  <rect x="57" y="64" width="38" height="8" rx="4" fill="#334155"/>
+  <circle cx="46" cy="83" r="4.5" fill="#F43F5E"/>
+  <rect x="57" y="79" width="34" height="8" rx="4" fill="#F43F5E"/>
+  <circle cx="46" cy="98" r="4.5" fill="#10B981"/>
+  <rect x="57" y="94" width="26" height="8" rx="4" fill="#94A3B8"/>
+</svg>

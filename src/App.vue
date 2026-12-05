@@ -5,7 +5,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Settings,
   BookOpen,
-  Terminal,
   Shield,
   ChevronDown,
   RefreshCw,
@@ -666,11 +665,11 @@ async function handleDeleteCase(caseId: string) {
       :class="[isMac ? 'pl-20' : 'pl-4', isWindows ? 'pr-0' : 'pr-4']"
     >
       <div class="pointer-events-none flex items-center gap-2">
-        <div
-          class="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm"
-        >
-          <Terminal class="h-3.5 w-3.5" />
-        </div>
+        <img
+          src="/favicon.svg"
+          alt="LogPilot"
+          class="h-6 w-6 shrink-0 rounded-md shadow-sm"
+        />
         <div class="flex items-baseline gap-2">
           <span
             class="text-sm font-bold tracking-tight text-slate-900 dark:text-white"
