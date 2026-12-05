@@ -42,8 +42,11 @@
 - **敏感信息不离机**：原始日志与本地源码仅留存本机；发往大模型前通过 Rust 本地脱敏引擎自动识别并替换 Bearer/JWT Token、密钥/口令、身份证号、银行卡号、手机号与 IP 地址，支持「脱敏堆栈对比」视图核对脱敏前后差异。
 - **SQL 只读安全护栏**：自动提取 AI 诊断报告中的 SQL 代码块并校验只读性，拦截 `INSERT / UPDATE / DELETE / DROP / ALTER` 等写操作，支持安全的 `SELECT` 核查 SQL 一键复制。
 
-### 5. 流式 AI 诊断、灵活模型选择与自定义 Prompt
-- **OpenAI 兼容接口 & 离线演示模式**：支持 DeepSeek、OpenAI、本地 Ollama 及第三方 OpenAI 兼容中转站，内置「测试连通」轻量探测；留空 API Key 时自动启用内置离线演示模式。
+### 5. 流式 AI 诊断、多轮追问、链路因果分析与全局研判
+- **OpenAI 兼容接口 & 离线演示模式**：支持 DeepSeek、OpenAI、本地 Ollama 及第三方 OpenAI 兼容中转站，内置「测试连通」轻量探测；留空 API Key 时自动启用内置离线演示模式（单类诊断、多轮追问、TraceId 链路分析与全局研判均支持开箱演示）。
+- **诊断页多轮追问与快捷指令胶囊**：首轮报告生成后支持围绕同一脱敏堆栈、定位源码、关联 DDL 与历史对话继续追问；内置 **「生成修复 Diff」「深化只读 SQL」「改写客户/现场话术」「补充单元测试」** 4 个快捷追问胶囊；每轮回复独立触发 SQL 只读安全护栏，沉淀案例时自动合并追问记录与安全 SQL。
+- **TraceId 链路级 AI 因果分析**：在「日志关键字检索」上下文工具栏点击 **「AI 链路因果分析」**，Rust 后端单遍流式抽取同一 TraceId 下的全部日志头及关联多行 Java 堆栈并完成本地脱敏，由 AI 还原请求时间线、明确区分「第一推动力（源头根因）」与「次生级联报错」，并支持一键反向定位首次报错行。
+- **全文件 AI 故障全局研判与排查简报**：面对几十类报错时，点击左侧统计卡片中的 **「AI 全局研判」**，基于全量脱敏聚类摘要、占比与起止时间先后，流式输出 **P0 / P1 / P2 排查优先级**、**跨异常因果关联推断** 与 **一键可发群《线上异常排查简报》**，并支持点击 Top 高频异常胶囊直达单类诊断。
 - **流式 UTF-8 编码安全**：采用字节级行缓冲（`SseLineBuffer`）按完整行解码 SSE 数据，彻底杜绝多字节中文与 Emoji 跨网络分片产生乱码。
 - **模型下拉选择与远程拉取**：设置弹窗与顶部状态栏均支持可搜索模型下拉框，自动调用 `/models` 接口拉取可用模型列表，并支持内置常用预设、手动刷新与自由输入自定义模型名。
 - **自定义诊断 Prompt**：支持用户自定义 System Prompt（定制角色设定、输出章节、Oracle/PostgreSQL 等数据库方言或回复话术风格），提供「载入默认模板」与「恢复默认」快捷操作，同时继续自动注入脱敏堆栈、源码、DDL 与历史案例。
@@ -72,6 +75,7 @@
 ```text
 log-pilot/
 ├── AGENTS.md                        # 项目技术栈与 macOS/Windows 双端开发规范
+├── ROADMAP.md                       # 后续功能演进规划与待办清单
 ├── src/
 │   ├── App.vue                      # 主工作台、一体化顶栏、项目/模型快捷切换、侧边栏折叠
 │   ├── api/tauri.ts                 # Tauri invoke / Channel 与系统文件对话框封装
@@ -80,9 +84,11 @@ log-pilot/
 │   ├── utils/theme.ts               # 深色/浅色主题切换与防闪烁缓存
 │   └── components/
 │       ├── LogDropZone.vue          # 大日志拖拽/选择/粘贴/一键演示入口
-│       ├── ErrorClusterList.vue     # 异常聚类列表与关键词筛选
-│       ├── DiagnosisPanel.vue       # AI 诊断报告、定位源码、关联 DDL、脱敏堆栈对比
-│       ├── LogSearchPanel.vue       # 大日志分屏全文检索、多色高亮、链路追踪、书签与导出
+│       ├── ErrorClusterList.vue     # 异常聚类列表、关键词筛选、次数跳转与 AI 全局研判入口
+│       ├── DiagnosisPanel.vue       # AI 诊断报告、多轮追问与快捷胶囊、定位源码、关联 DDL、脱敏堆栈对比
+│       ├── LogSearchPanel.vue       # 大日志分屏全文检索、聚类精准定位、多色高亮、链路追踪、书签与导出
+│       ├── TraceAnalysisDrawer.vue  # TraceId 链路级 AI 因果分析抽屉与首次报错反向定位
+│       ├── GlobalTriageDrawer.vue   # 全文件 AI 故障全局研判、Top 异常直达与一键复制发群简报
 │       ├── SettingsModal.vue        # 外观主题、多项目管理、大模型配置与自定义 Prompt
 │       ├── ModelSelect.vue          # 可搜索可拉取的模型下拉选择框
 │       └── CaseDrawer.vue           # 案例库检索、完整 Markdown 详情与人工备注编辑
@@ -93,11 +99,11 @@ log-pilot/
         ├── lib.rs                   # Tauri 命令注册与双端窗口初始化
         ├── models.rs                # 前后端共享数据结构（camelCase + 向后兼容）
         ├── log_parser.rs            # 大日志流式解析、业务栈帧指纹聚合与精确行号记录
-        ├── log_searcher.rs          # 大日志流式检索、按行号精准加载、组合过滤、分色高亮、上下文读取与导出
+        ├── log_searcher.rs          # 大日志流式检索、按行号精准加载、TraceId 链路抽取、组合过滤与导出
         ├── sanitizer.rs             # 本地敏感信息脱敏引擎
         ├── code_locator.rs          # 跨项目 Java 源码与 MyBatis Mapper XML 定位
         ├── ddl_matcher.rs           # 跨项目 schema.sql 表结构匹配
-        ├── llm_client.rs            # OpenAI 兼容客户端、/models 拉取、UTF-8 SSE 解码与 SQL 护栏
+        ├── llm_client.rs            # OpenAI 兼容客户端、多轮追问、Trace/全局研判流式引擎与 SQL 护栏
         ├── store.rs                 # 本机配置与案例库 JSON 持久化及旧配置迁移
         └── demo_data.rs             # 内置一键演示工作区生成器
 ```

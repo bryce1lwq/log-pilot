@@ -1436,18 +1436,6 @@ onBeforeUnmount(() => {
               </span>
             </button>
 
-            <!-- AI Trace Chain Causal Analysis Button -->
-            <button
-              v-if="detectedIdentifiers.traceId"
-              type="button"
-              :title="`抽取整条 TraceId 链路（含关联多行堆栈并本地脱敏），由 AI 还原时间线并定位源头根因`"
-              class="flex items-center gap-1 rounded-md bg-violet-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-sm transition hover:bg-violet-500"
-              @click="emit('analyze-trace', detectedIdentifiers.traceId)"
-            >
-              <Sparkles class="h-3 w-3 shrink-0" />
-              <span>AI 链路因果分析</span>
-            </button>
-
             <!-- Auto-Detected Thread Tracking Button -->
             <button
               v-if="detectedIdentifiers.threadName"
@@ -1563,18 +1551,83 @@ onBeforeUnmount(() => {
               }}
             </button>
 
-            <button
-              type="button"
-              class="flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
-              @click="handleDiagnoseContext"
+            <!-- AI Trace Chain Causal Analysis Button (grouped with AI actions on the right) -->
+            <div
+              v-if="detectedIdentifiers.traceId"
+              class="group/trace-ai relative"
             >
-              <Sparkles class="h-3 w-3" />
-              {{
-                normalizedRange
-                  ? `选中 ${selectedRangeLines.length} 行送入 AI`
-                  : "送入 AI 诊断"
-              }}
-            </button>
+              <button
+                type="button"
+                class="flex items-center gap-1 rounded-md bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition hover:bg-violet-500"
+                @click="emit('analyze-trace', detectedIdentifiers.traceId)"
+              >
+                <GitBranch class="h-3 w-3 shrink-0" />
+                <span>AI 链路因果分析</span>
+              </button>
+
+              <!-- Hover Explanation Tooltip -->
+              <div
+                role="tooltip"
+                class="pointer-events-none invisible absolute right-0 top-full z-30 mt-1.5 w-72 translate-y-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 p-3 text-left text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 opacity-0 shadow-xl backdrop-blur transition-all duration-150 group-hover/trace-ai:visible group-hover/trace-ai:translate-y-0 group-hover/trace-ai:opacity-100"
+              >
+                <div class="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <GitBranch class="h-3.5 w-3.5 text-violet-500" />
+                  <span>TraceId 链路级 AI 因果分析</span>
+                </div>
+                <p class="mt-1 text-[10.5px] text-slate-500 dark:text-slate-400">
+                  同一请求出现连环报错时，自动串联整条链路找出第一推动力：
+                </p>
+                <ul class="mt-1.5 space-y-1 text-[10.5px]">
+                  <li>• 流式抽取该 TraceId 全部日志及<strong class="text-slate-800 dark:text-slate-200">关联多行堆栈</strong></li>
+                  <li>• 按时间线区分<strong class="text-rose-600 dark:text-rose-300">源头根因</strong>与<strong class="text-slate-800 dark:text-slate-200">次生级联报错</strong></li>
+                  <li>• 输出只读核查 SQL，并可一键定位首次报错行</li>
+                </ul>
+                <p class="mt-2 border-t border-slate-200/80 dark:border-slate-800 pt-1.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                  Rust 本地自动脱敏与裁剪后发往大模型。
+                </p>
+              </div>
+            </div>
+
+            <div class="group/diag-ai relative">
+              <button
+                type="button"
+                class="flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                @click="handleDiagnoseContext"
+              >
+                <Sparkles class="h-3 w-3" />
+                {{
+                  normalizedRange
+                    ? `选中 ${selectedRangeLines.length} 行送入 AI`
+                    : "送入 AI 诊断"
+                }}
+              </button>
+
+              <!-- Hover Explanation Tooltip -->
+              <div
+                role="tooltip"
+                class="pointer-events-none invisible absolute right-0 top-full z-30 mt-1.5 w-72 translate-y-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 p-3 text-left text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 opacity-0 shadow-xl backdrop-blur transition-all duration-150 group-hover/diag-ai:visible group-hover/diag-ai:translate-y-0 group-hover/diag-ai:opacity-100"
+              >
+                <div class="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <Sparkles class="h-3.5 w-3.5 text-sky-500" />
+                  <span>片段送入 AI 深度诊断</span>
+                </div>
+                <p class="mt-1 text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {{
+                    normalizedRange
+                      ? `将已框选的 L${normalizedRange.start}~L${normalizedRange.end}（${selectedRangeLines.length} 行）送入诊断页：`
+                      : "将当前展开的日志上下文（或 Shift+点击行号框选区间）送入诊断页："
+                  }}
+                </p>
+                <ul class="mt-1.5 space-y-1 text-[10.5px]">
+                  <li>• 自动识别堆栈并跨项目关联本地<strong class="text-slate-800 dark:text-slate-200"> Java 源码与表 DDL</strong></li>
+                  <li>• 流式生成根因假设、<strong class="text-emerald-700 dark:text-emerald-300">只读核查 SQL</strong> 与回复话术</li>
+                  <li>• 支持后续<strong class="text-sky-700 dark:text-sky-300">多轮追问</strong>（修复 Diff / 优化 SQL / 改写话术）</li>
+                </ul>
+                <p class="mt-2 border-t border-slate-200/80 dark:border-slate-800 pt-1.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                  发往大模型前自动经本地脱敏引擎处理。
+                </p>
+              </div>
+            </div>
           </div>
         </div>
 
