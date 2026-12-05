@@ -274,6 +274,20 @@ export async function startTraceAiAnalysis(
   });
 }
 
+export async function startGlobalAiTriage(
+  scanResult: LogScanResult,
+  config: AppConfig,
+  onEvent: (evt: StreamChunkEvent) => void
+): Promise<void> {
+  const channel = new Channel<StreamChunkEvent>();
+  channel.onmessage = onEvent;
+  return invoke("start_global_ai_triage", {
+    scanResult,
+    config,
+    onEvent: channel,
+  });
+}
+
 export async function listCases(): Promise<DiagnosisCase[]> {
   return invoke<DiagnosisCase[]>("list_cases");
 }

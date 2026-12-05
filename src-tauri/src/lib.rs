@@ -375,6 +375,26 @@ async fn start_trace_ai_analysis(
 }
 
 #[tauri::command]
+async fn start_global_ai_triage(
+    scan_result: LogScanResult,
+    config: AppConfig,
+    on_event: Channel<StreamChunkEvent>,
+) -> Result<(), String> {
+    let res = llm_client::stream_global_triage(&config, &scan_result, |evt| {
+        let _ = on_event.send(evt);
+    })
+    .await;
+
+    if let Err(err) = res {
+        let _ = on_event.send(StreamChunkEvent::Error {
+            message: err.clone(),
+        });
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn list_cases(app: AppHandle) -> Result<Vec<DiagnosisCase>, String> {
     let dir = get_app_dir(&app)?;
     Ok(store::list_cases(&dir))
@@ -431,6 +451,7 @@ pub fn run() {
             start_diagnosis_followup,
             prepare_trace_timeline,
             start_trace_ai_analysis,
+            start_global_ai_triage,
             list_cases,
             save_case,
             delete_case,

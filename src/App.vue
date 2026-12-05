@@ -28,6 +28,7 @@ import LogSearchPanel from "./components/LogSearchPanel.vue";
 import SettingsModal from "./components/SettingsModal.vue";
 import CaseDrawer from "./components/CaseDrawer.vue";
 import TraceAnalysisDrawer from "./components/TraceAnalysisDrawer.vue";
+import GlobalTriageDrawer from "./components/GlobalTriageDrawer.vue";
 import {
   deleteCase,
   listCases,
@@ -43,6 +44,7 @@ import {
   setupDemoWorkspace,
   startAiDiagnosis,
   startDiagnosisFollowup,
+  startGlobalAiTriage,
   startTraceAiAnalysis,
 } from "./api/tauri";
 import {
@@ -258,6 +260,11 @@ const traceMarkdown = ref("");
 const traceSqlGuard = ref<SqlGuardReport | null>(null);
 const traceError = ref<string | null>(null);
 
+const triageDrawerOpen = ref(false);
+const triageAnalyzing = ref(false);
+const triageMarkdown = ref("");
+const triageError = ref<string | null>(null);
+
 const toastMessage = ref<string | null>(null);
 
 let unlistenDragDrop: (() => void) | null = null;
@@ -451,6 +458,9 @@ async function handleScanFile(filePath: string) {
   sqlGuard.value = null;
   followupTurns.value = [];
   followupLoading.value = false;
+  triageMarkdown.value = "";
+  triageError.value = null;
+  triageAnalyzing.value = false;
   currentLogFilePath.value = filePath;
   currentRawLogText.value = null;
 
@@ -477,6 +487,9 @@ async function handleScanFile(filePath: string) {
 async function handleParsePaste(rawText: string) {
   currentLogFilePath.value = null;
   currentRawLogText.value = rawText;
+  triageMarkdown.value = "";
+  triageError.value = null;
+  triageAnalyzing.value = false;
   try {
     const res = await parsePastedLog(
       rawText,
@@ -687,6 +700,47 @@ async function handleJumpFromTraceToLine(lineNumber: number) {
   workspaceMode.value = "search";
   await nextTick();
   await logSearchPanelRef.value?.jumpToLineNumber(lineNumber);
+}
+
+async function runGlobalAiTriage() {
+  if (!scanResult.value || scanResult.value.clusters.length === 0) return;
+  triageAnalyzing.value = true;
+  triageMarkdown.value = "";
+  triageError.value = null;
+  try {
+    await startGlobalAiTriage(scanResult.value, config.value, (evt) => {
+      if (evt.event === "delta") {
+        triageMarkdown.value += evt.data.content;
+      } else if (evt.event === "done") {
+        triageMarkdown.value = evt.data.fullContent;
+        triageAnalyzing.value = false;
+      } else if (evt.event === "error") {
+        triageError.value = evt.data.message;
+        triageAnalyzing.value = false;
+        showToast(`AI 全局研判失败：${evt.data.message}`);
+      }
+    });
+  } catch (err) {
+    triageError.value = String(err);
+    triageAnalyzing.value = false;
+    showToast(`调用 AI 全局研判失败：${String(err)}`);
+  }
+}
+
+async function handleOpenGlobalTriage() {
+  if (!scanResult.value || scanResult.value.clusters.length === 0) {
+    showToast("请先导入日志并扫描出异常聚类后再执行全局研判");
+    return;
+  }
+  triageDrawerOpen.value = true;
+  if (!triageMarkdown.value && !triageAnalyzing.value) {
+    await runGlobalAiTriage();
+  }
+}
+
+async function handleSelectClusterFromTriage(cluster: ErrorCluster) {
+  triageDrawerOpen.value = false;
+  await handleSelectCluster(cluster);
 }
 
 async function handleDiagnose() {
@@ -1175,8 +1229,11 @@ async function handleDeleteCase(caseId: string) {
         <ErrorClusterList
           :scan-result="scanResult"
           :selected-id="selectedCluster?.id ?? null"
+          :triage-analyzing="triageAnalyzing"
+          :has-triage-report="Boolean(triageMarkdown)"
           @select="handleSelectCluster"
           @inspect-in-search="handleInspectClusterInSearch"
+          @global-triage="handleOpenGlobalTriage"
         />
       </aside>
 
@@ -1314,6 +1371,17 @@ async function handleDeleteCase(caseId: string) {
       @close="traceDrawerOpen = false"
       @reanalyze="handleReanalyzeTrace"
       @jump-line="handleJumpFromTraceToLine"
+    />
+
+    <GlobalTriageDrawer
+      :open="triageDrawerOpen"
+      :scan-result="scanResult"
+      :analyzing="triageAnalyzing"
+      :markdown="triageMarkdown"
+      :error="triageError"
+      @close="triageDrawerOpen = false"
+      @reanalyze="runGlobalAiTriage"
+      @select-cluster="handleSelectClusterFromTriage"
     />
   </div>
 </template>

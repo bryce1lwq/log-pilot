@@ -1,7 +1,8 @@
 use crate::models::{
-    AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult, PreparedContext,
-    SqlGuardReport, StreamChunkEvent, TraceTimelineSummary,
+    AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult, LogScanResult,
+    PreparedContext, SqlGuardReport, StreamChunkEvent, TraceTimelineSummary,
 };
+use crate::sanitizer;
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::json;
@@ -745,6 +746,214 @@ pub fn build_trace_analysis_prompt(summary: &TraceTimelineSummary) -> (String, S
     (TRACE_ANALYSIS_SYSTEM_PROMPT.to_string(), user_prompt)
 }
 
+pub const GLOBAL_TRIAGE_SYSTEM_PROMPT: &str = r#"你是资深 Java 线上稳定性架构师与故障应急指挥专家（Incident Commander）。
+请严格基于用户提供的【单份大日志全量异常聚类统计清单】（包含异常类型、业务代码位置、出现频次/占比、首次与末次时间、脱敏报错摘要），进行全局故障研判与优先级排序，禁止凭空编造未出现在清单中的异常。
+
+请使用清晰的中文 Markdown，按以下 4 个章节输出：
+## 1. 故障总体态势评估
+用 3-4 句话概括本次日志的整体风险等级、核心异常爆发时间窗、主要受影响的业务模块或依赖组件。
+
+## 2. 排查优先级分级（P0 / P1 / P2 噪音）
+使用 Markdown 表格或分级清单，明确标注各主要异常的优先级：
+- **P0（立即阻断/核心根因）**：高频、影响核心主流程或明显为源头故障的异常；
+- **P1（次生受影响/局部故障）**：由 P0 引发或影响局部功能的异常；
+- **P2（低频/可延后观察噪音）**：偶发抖动或非核心告警。
+
+## 3. 跨异常因果关联推断
+结合各类异常的「首次出现时间」「出现频次」及「业务类名/调用链特征」，推断哪些异常之间存在因果传导关系（例如：下游超时 → Feign 异常 → 上游空指针/事务回滚），明确建议研发先从哪 1-2 类异常切入即可一并解决连锁问题。
+
+## 4. 一键可发群《线上异常排查简报》
+在下方使用 Markdown 引用块（每行以 `>` 开头）输出一段结构紧凑、可直接复制到钉钉/企微/飞书故障群或值班日报的标准化简报，包含：日志规模、Top 核心异常、初步因果判断、建议排查顺序与下一步动作。"#;
+
+pub fn build_global_triage_prompt(scan: &LogScanResult) -> (String, String) {
+    let total_events = scan.total_error_events.max(1);
+    let max_items = 30usize;
+    let listed = scan.clusters.len().min(max_items);
+    let size_mb = scan.file_size_bytes as f64 / (1024.0 * 1024.0);
+
+    let mut user_prompt = format!(
+        "### 日志文件全局统计\n- 文件名：{}\n- 日志体积：{:.2} MB | 总行数：{} 行\n- 报错事件总数：{} 条 | 聚合异常种类：{} 类（下方展示高频 Top {} 类）\n\n### 高频异常聚类清单（已脱敏）\n",
+        scan.file_name,
+        size_mb,
+        scan.total_lines,
+        scan.total_error_events,
+        scan.clusters.len(),
+        listed
+    );
+
+    for (idx, cluster) in scan.clusters.iter().take(max_items).enumerate() {
+        let ratio = (cluster.count as f64 / total_events as f64) * 100.0;
+        let loc = cluster
+            .business_frame
+            .as_ref()
+            .map(|f| {
+                format!(
+                    "{}.{}:{}",
+                    f.file_name,
+                    f.method_name,
+                    f.line_number.map(|n| n.to_string()).unwrap_or_else(|| "?".to_string())
+                )
+            })
+            .unwrap_or_else(|| "未命中业务包帧".to_string());
+        let raw_msg = if cluster.message.trim().is_empty() {
+            cluster.fingerprint.as_str()
+        } else {
+            cluster.message.as_str()
+        };
+        let sanitized_msg = sanitizer::sanitize_text(raw_msg).sanitized_text;
+        let clipped_msg: String = sanitized_msg.chars().take(180).collect();
+
+        user_prompt.push_str(&format!(
+            "{}. **{}** | 出现 **{} 次** ({:.1}%) | 位置：`{}` | 时间：`{} ~ {}` | TraceId样本：`{}`\n   - 摘要：{}\n",
+            idx + 1,
+            cluster.exception_type,
+            cluster.count,
+            ratio,
+            loc,
+            cluster.first_seen,
+            cluster.last_seen,
+            cluster.sample_trace_id.as_deref().unwrap_or("无"),
+            clipped_msg
+        ));
+    }
+
+    (GLOBAL_TRIAGE_SYSTEM_PROMPT.to_string(), user_prompt)
+}
+
+pub async fn stream_global_triage<F>(
+    config: &AppConfig,
+    scan: &LogScanResult,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    if scan.clusters.is_empty() {
+        return Err("当前日志未识别到异常聚类，无需进行全局研判".to_string());
+    }
+
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return run_offline_global_triage_demo_stream(scan, emit).await;
+    }
+
+    let (system_prompt, user_prompt) = build_global_triage_prompt(scan);
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    stream_chat_messages(config, messages, emit).await
+}
+
+async fn run_offline_global_triage_demo_stream<F>(
+    scan: &LogScanResult,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let total_events = scan.total_error_events.max(1);
+    let mut table_rows = String::new();
+    for (idx, cluster) in scan.clusters.iter().take(8).enumerate() {
+        let short_exc = cluster
+            .exception_type
+            .rsplit('.')
+            .next()
+            .unwrap_or(&cluster.exception_type);
+        let ratio = (cluster.count as f64 / total_events as f64) * 100.0;
+        let priority = if idx < 2 || ratio >= 15.0 {
+            "**P0（优先）**"
+        } else if idx < 5 || ratio >= 5.0 {
+            "P1（跟进）"
+        } else {
+            "P2（观察）"
+        };
+        let loc = cluster
+            .business_frame
+            .as_ref()
+            .map(|f| format!("{}:{}", f.file_name, f.line_number.unwrap_or(0)))
+            .unwrap_or_else(|| "-".to_string());
+        table_rows.push_str(&format!(
+            "| {priority} | `{short_exc}` | `{loc}` | {} ({:.1}%) | {} ~ {} |\n",
+            cluster.count, ratio, cluster.first_seen, cluster.last_seen
+        ));
+    }
+
+    let top1 = scan
+        .clusters
+        .first()
+        .map(|c| {
+            format!(
+                "`{}`（{} 次）",
+                c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type),
+                c.count
+            )
+        })
+        .unwrap_or_else(|| "无".to_string());
+    let top2 = scan
+        .clusters
+        .get(1)
+        .map(|c| {
+            format!(
+                "`{}`（{} 次）",
+                c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type),
+                c.count
+            )
+        })
+        .unwrap_or_else(|| "无".to_string());
+    let top3 = scan
+        .clusters
+        .get(2)
+        .map(|c| {
+            format!(
+                "`{}`（{} 次）",
+                c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type),
+                c.count
+            )
+        })
+        .unwrap_or_else(|| "无".to_string());
+
+    let size_mb = scan.file_size_bytes as f64 / (1024.0 * 1024.0);
+    let demo_markdown = format!(
+        r#"> 💡 **当前为离线演示模式**（未配置 API Key 时自动启用；在右上角「设置」接入真实大模型后，将结合全部异常语义深度推演因果关系）。
+
+## 1. 故障总体态势评估
+本次扫描 `{}`（{:.2} MB，共 {} 行），累计识别 **{} 条报错事件**，聚合为 **{} 类异常**。异常高度集中在头部几类高频故障（Top 1 为 {}），建议采用“先抓 P0 源头、再收敛级联报错”的排查策略，避免在几十类次生异常中分散精力。
+
+## 2. 排查优先级分级（P0 / P1 / P2 噪音）
+
+| 优先级 | 异常类型 | 业务位置 | 频次（占比） | 时间范围 |
+| --- | --- | --- | --- | --- |
+{table_rows}
+## 3. 跨异常因果关联推断
+1. **源头异常特征**：高频超时/连接异常（如 `SocketTimeoutException`）或数据库唯一约束/空值异常往往是第一推动力，发生后会直接导致调用方拿不到预期返回。
+2. **级联传导路径**：当下游 RPC/数据库率先失败时，上游常在毫秒内紧跟抛出 `FeignInvokeException` 或 `NullPointerException`。建议先点击上方 **P0 异常胶囊** 切入单类诊断，并利用「TraceId 链路因果分析」确认同请求内最先出错的行号。
+
+## 4. 一键可发群《线上异常排查简报》
+> 【LogPilot 线上日志全局研判简报】
+> - 排查日志：`{}`（{:.2} MB / {} 行），共扫描出 {} 条报错、聚合 {} 类异常。
+> - 核心聚焦 Top 3：1) {}；2) {}；3) {}。
+> - 初步研判：报错主要集中在上述 P0 头部异常，其余中低频异常疑似为其触发的次生级联报错。
+> - 下一步动作：优先针对 P0 异常核对关联表基础配置与下游接口耗时，使用只读核查 SQL 确认受影响单据范围并同步现场处理。"#,
+        scan.file_name,
+        size_mb,
+        scan.total_lines,
+        scan.total_error_events,
+        scan.clusters.len(),
+        top1,
+        scan.file_name,
+        size_mb,
+        scan.total_lines,
+        scan.total_error_events,
+        scan.clusters.len(),
+        top1,
+        top2,
+        top3
+    );
+
+    emit_offline_markdown(&demo_markdown, emit).await
+}
+
 pub async fn stream_trace_analysis<F>(
     config: &AppConfig,
     summary: &TraceTimelineSummary,
@@ -1301,6 +1510,22 @@ DELETE FROM t_expense_bill WHERE id = 1;
         assert!(trace_sys.contains("第一推动力"));
         assert!(trace_user.contains("req-112233"));
         assert!(trace_user.contains("第 42 行"));
+
+        let mut cluster_with_phone = cluster.clone();
+        cluster_with_phone.message = "用户手机号 13812345678 预算为空".to_string();
+        let scan = LogScanResult {
+            file_name: "prod.log".to_string(),
+            file_size_bytes: 10 * 1024 * 1024,
+            total_lines: 50_000,
+            elapsed_ms: 420,
+            total_error_events: 10,
+            clusters: vec![cluster_with_phone],
+        };
+        let (triage_sys, triage_user) = build_global_triage_prompt(&scan);
+        assert!(triage_sys.contains("排查优先级分级"));
+        assert!(triage_user.contains("prod.log"));
+        assert!(triage_user.contains("30.0%"));
+        assert!(!triage_user.contains("13812345678"));
     }
 
     #[test]

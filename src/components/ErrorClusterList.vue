@@ -6,17 +6,22 @@ import {
   Clock,
   Zap,
   ArrowUpRight,
+  Sparkles,
+  Loader2,
 } from "lucide-vue-next";
 import type { ErrorCluster, LogScanResult } from "../types";
 
 const props = defineProps<{
   scanResult: LogScanResult | null;
   selectedId: string | null;
+  triageAnalyzing?: boolean;
+  hasTriageReport?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "select", cluster: ErrorCluster): void;
   (e: "inspect-in-search", cluster: ErrorCluster): void;
+  (e: "global-triage"): void;
 }>();
 
 const keyword = ref("");
@@ -69,6 +74,24 @@ function formatSize(bytes: number): string {
           {{ scanResult.totalErrorEvents }} 条报错 → {{ scanResult.clusters.length }} 类
         </span>
       </div>
+      <button
+        v-if="scanResult.clusters.length > 0"
+        type="button"
+        class="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-50/90 dark:bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300 transition hover:border-sky-500/60 hover:bg-sky-100 dark:hover:bg-sky-500/25"
+        @click="emit('global-triage')"
+      >
+        <Loader2 v-if="triageAnalyzing" class="h-3.5 w-3.5 animate-spin" />
+        <Sparkles v-else class="h-3.5 w-3.5" />
+        <span>
+          {{
+            triageAnalyzing
+              ? "AI 全局研判生成中..."
+              : hasTriageReport
+                ? "查看 AI 全局研判与故障简报"
+                : "AI 全局研判（优先级 + 因果 + 简报）"
+          }}
+        </span>
+      </button>
     </div>
 
     <div v-if="scanResult" class="relative mb-2.5">
