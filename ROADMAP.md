@@ -13,7 +13,31 @@
 - **目标能力**：
   - 在「日志关键字检索」工具栏增加 **「AI 生成筛选」** 入口；
   - 支持输入自然语言，如 *“查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新”*；
-  - AI 返回结构化 JSON 筛选条件（`query`、`level`、`excludeQuery`、`timeStart`、`timeEnd`、`useRegex`），前端一键回填并执行检索。
+  - AI 返回结构化 JSON 筛选条件并回填到现有检索控件，一键触发本机 Rust 引擎检索。
+- **实现原理（Text-to-Filter 四步链路）**：
+  1. **语义翻译（自然语言 → 结构化检索 JSON）**：不上传原始大日志，仅让 AI 作为“查询条件翻译器”，将用户意图映射为与 `log_searcher.rs` 字段一一对应的严格 JSON：
+     ```json
+     {
+       "query": "报销|timeout|SocketTimeoutException|Feign",
+       "level": "ERROR",
+       "excludeQuery": "heartbeat,心跳,cache,缓存刷新",
+       "timeStart": "10:30",
+       "timeEnd": "10:45",
+       "useRegex": false,
+       "caseSensitive": false,
+       "explanation": "筛选 10:30~10:45 的 ERROR 日志，匹配报销/超时/Feign，并排除心跳与缓存刷新"
+     }
+     ```
+  2. **上下文锚定（Grounding，零敏感正文）**：在 Prompt 中附带极少量脱敏元信息，帮助 AI 对齐当前日志的真实写法：
+     - **时间锚点**：日志大致日期/起止时间范围；
+     - **高频异常词表**：已聚类出的 Top 10 异常类名短名（便于中英文同义扩写，如“超时”扩写为 `timeout|SocketTimeoutException`）；
+     - **脱敏格式样本**：2~3 行脱敏后的日志头样例（用于对齐时间戳、级别与线程名格式）。
+  3. **Rust 侧强校验与离线兜底**：
+     - 自动剥离可能存在的 ` ```json ` 外壳并反序列化；
+     - 严格校验 `level` 枚举值（`"" / ERROR / WARN / INFO / DEBUG`），复用 `parse_time_bound` 校验起止时间格式；
+     - 当 `useRegex: true` 时先用 `regex::Regex::new` 预编译校验，非法正则自动降级为普通词搜索；
+     - 未配置 API Key 时启用本地轻量规则兜底（正则抽取时间窗口、日志级别词与“排除 xxx”条件），保证离线演示模式同样可用。
+  4. **透明回填与人工微调（Human-in-the-loop）**：前端将校验后的结果直接回填至搜索框、级别快筛、排除词与起止时间输入框，展示 AI 的一句 `explanation` 理解说明并自动执行本机 `AhoCorasick` / SIMD 毫秒级检索，用户可随时手动增删关键词再复查。
 
 ### 2. 智能识别「非堆栈类软报错」（业务失败码归纳）
 - **痛点**：不少 Java 业务接口不抛出 Exception，而是以 `INFO` / `WARN` 级别打印业务失败 JSON（如 `{"code":"500","msg":"预算余额不足"}`）。
