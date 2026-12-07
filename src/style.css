@@ -20,25 +20,41 @@
   }
 }
 
+/* 滚动条：加大拖拽热区（透明边框 + padding-box 裁剪，视觉略细、可点区域更大） */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 14px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.3);
+  background-color: rgba(100, 116, 139, 0.35);
+  background-clip: padding-box;
+  border: 2px solid transparent;
   border-radius: 9999px;
+  min-width: 40px;
+  min-height: 40px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.5);
+  background-color: rgba(100, 116, 139, 0.55);
+  border-width: 1px;
+}
+::-webkit-scrollbar-thumb:active {
+  background-color: rgba(100, 116, 139, 0.7);
+  border-width: 1px;
 }
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background-color: rgba(148, 163, 184, 0.3);
 }
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background-color: rgba(148, 163, 184, 0.5);
+}
+.dark ::-webkit-scrollbar-thumb:active {
+  background-color: rgba(148, 163, 184, 0.65);
 }
 
 /* Light mode Markdown */

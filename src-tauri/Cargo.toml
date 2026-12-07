@@ -1,6 +1,6 @@
 [package]
 name = "log-pilot"
-version = "0.1.0"
+version = "0.1.1"
 description = "LogPilot - Java 线上报错智能诊断助手"
 authors = ["cqx"]
 edition = "2021"
