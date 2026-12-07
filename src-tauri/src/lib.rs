@@ -9,9 +9,9 @@ mod sanitizer;
 mod store;
 
 use models::{
-    AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster, ExportLogResult,
-    LlmModelsResult, LlmTestResult, LogContextResult, LogScanResult, LogSearchResult,
-    PreparedContext, ScanProgressEvent, StreamChunkEvent, TraceTimelineSummary,
+    AiSearchFilterResult, AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster,
+    ExportLogResult, LlmModelsResult, LlmTestResult, LogContextResult, LogScanResult,
+    LogSearchResult, PreparedContext, ScanProgressEvent, StreamChunkEvent, TraceTimelineSummary,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -375,6 +375,30 @@ async fn start_trace_ai_analysis(
 }
 
 #[tauri::command]
+async fn generate_ai_search_filter(
+    file_path: Option<String>,
+    raw_text: Option<String>,
+    natural_query: String,
+    top_exceptions: Vec<String>,
+    config: AppConfig,
+) -> Result<AiSearchFilterResult, String> {
+    let grounding = tokio::task::spawn_blocking(move || {
+        let in_path = file_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        log_searcher::extract_search_grounding_meta(
+            in_path.as_deref(),
+            raw_text.as_deref(),
+            &top_exceptions,
+        )
+    })
+    .await
+    .map_err(|e| format!("提取日志上下文元信息失败: {e}"))?;
+
+    llm_client::generate_search_filter(&config, &natural_query, &grounding).await
+}
+
+#[tauri::command]
 async fn start_global_ai_triage(
     scan_result: LogScanResult,
     config: AppConfig,
@@ -451,6 +475,7 @@ pub fn run() {
             start_diagnosis_followup,
             prepare_trace_timeline,
             start_trace_ai_analysis,
+            generate_ai_search_filter,
             start_global_ai_triage,
             list_cases,
             save_case,

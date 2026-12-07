@@ -216,3 +216,16 @@ export interface TraceTimelineSummary {
   truncated: boolean;
   timelinePreview: string;
 }
+
+export interface AiSearchFilterResult {
+  query: string;
+  level: string;
+  excludeQuery: string;
+  timeStart: string;
+  timeEnd: string;
+  useRegex: boolean;
+  caseSensitive: boolean;
+  explanation: string;
+  warnings: string[];
+  offlineFallback: boolean;
+}

@@ -1,13 +1,13 @@
 use crate::models::{
     ExportLogResult, HighlightSpan, LogContextLine, LogContextResult, LogSearchMatch,
-    LogSearchResult, TraceTimelineSummary,
+    LogSearchResult, SearchGroundingMeta, TraceTimelineSummary,
 };
 use crate::sanitizer;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -278,6 +278,45 @@ fn parse_time_bound(raw: &str, is_end: bool) -> Result<Option<TimeBound>, String
         date: date_opt,
         time: time_arr,
     }))
+}
+
+pub fn validate_time_bound(raw: &str, is_end: bool) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(bound) = parse_time_bound(trimmed, is_end)? else {
+        return Ok(None);
+    };
+    let hh: u8 = std::str::from_utf8(&bound.time[0..2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(99);
+    let mm: u8 = std::str::from_utf8(&bound.time[3..5])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(99);
+    let ss: u8 = std::str::from_utf8(&bound.time[6..8])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(99);
+    if hh > 23 || mm > 59 || ss > 59 {
+        return Err(format!("时间超出合法范围: {trimmed}"));
+    }
+    if let Some(d) = bound.date {
+        let mo: u8 = std::str::from_utf8(&d[5..7])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(99);
+        let da: u8 = std::str::from_utf8(&d[8..10])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(99);
+        if !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+            return Err(format!("日期超出合法范围: {trimmed}"));
+        }
+    }
+    Ok(Some(trimmed.replace('T', " ")))
 }
 
 #[inline]
@@ -1651,6 +1690,167 @@ pub fn export_text_snippet(text: &str, output_path: &Path) -> Result<ExportLogRe
     })
 }
 
+fn collect_sanitized_header_sample(line: &[u8]) -> String {
+    let text = bytes_to_cow_str(line);
+    let clipped = truncate_trace_line(text.trim(), 200);
+    sanitizer::sanitize_text(&clipped).sanitized_text
+}
+
+fn collect_grounding_from_head_lines<'a, I>(
+    lines: I,
+    first_timestamp: &mut Option<String>,
+    sample_headers: &mut Vec<String>,
+) where
+    I: Iterator<Item = &'a [u8]>,
+{
+    const MAX_HEADER_SAMPLES: usize = 3;
+    let mut seen_levels: Vec<Option<LogLevel>> = Vec::new();
+    let mut fallback_headers: Vec<String> = Vec::new();
+
+    for (idx, raw_line) in lines.take(400).enumerate() {
+        let line = strip_line_ending_and_bom(raw_line, idx == 0);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ts) = LineTimestamp::detect_bytes(line) {
+            if first_timestamp.is_none() {
+                *first_timestamp = Some(format_line_timestamp(&ts));
+            }
+            if sample_headers.len() < MAX_HEADER_SAMPLES {
+                let lvl = LogLevel::detect_bytes(line);
+                if !seen_levels.contains(&lvl) {
+                    seen_levels.push(lvl);
+                    sample_headers.push(collect_sanitized_header_sample(line));
+                } else if fallback_headers.len() < MAX_HEADER_SAMPLES {
+                    fallback_headers.push(collect_sanitized_header_sample(line));
+                }
+            }
+        }
+        if first_timestamp.is_some()
+            && sample_headers.len() >= MAX_HEADER_SAMPLES
+            && fallback_headers.len() >= MAX_HEADER_SAMPLES
+        {
+            break;
+        }
+    }
+
+    for item in fallback_headers {
+        if sample_headers.len() >= MAX_HEADER_SAMPLES {
+            break;
+        }
+        if !sample_headers.iter().any(|existing| existing == &item) {
+            sample_headers.push(item);
+        }
+    }
+}
+
+fn find_last_timestamp_in_bytes(buf: &[u8], skip_first_partial: bool) -> Option<String> {
+    let slice = if skip_first_partial {
+        match memchr::memchr(b'\n', buf) {
+            Some(pos) if pos + 1 < buf.len() => &buf[pos + 1..],
+            _ => buf,
+        }
+    } else {
+        buf
+    };
+    for raw_line in slice.rsplit(|&b| b == b'\n').take(400) {
+        let line = strip_line_ending_and_bom(raw_line, !skip_first_partial);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ts) = LineTimestamp::detect_bytes(line) {
+            return Some(format_line_timestamp(&ts));
+        }
+    }
+    None
+}
+
+/// Extracts minimal, zero-sensitive-body grounding metadata from the log source in < 5ms:
+/// - approximate start/end timestamps (head + tail 64KB sampling)
+/// - deduplicated Top 10 exception short names
+/// - 2~3 sanitized log header lines for timestamp/level/thread format alignment
+pub fn extract_search_grounding_meta(
+    file_path: Option<&Path>,
+    raw_text: Option<&str>,
+    top_exceptions: &[String],
+) -> SearchGroundingMeta {
+    const SAMPLE_WINDOW_BYTES: usize = 64 * 1024;
+
+    let mut cleaned_exceptions: Vec<String> = Vec::new();
+    for raw in top_exceptions {
+        let short = raw.trim().rsplit('.').next().unwrap_or("").trim();
+        if short.is_empty() || short == "ApplicationErrorLog" {
+            continue;
+        }
+        let safe = sanitizer::sanitize_text(short).sanitized_text;
+        if !cleaned_exceptions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&safe))
+        {
+            cleaned_exceptions.push(safe);
+            if cleaned_exceptions.len() >= 10 {
+                break;
+            }
+        }
+    }
+
+    let mut first_timestamp: Option<String> = None;
+    let mut last_timestamp: Option<String> = None;
+    let mut sample_headers: Vec<String> = Vec::new();
+
+    if let Some(path) = file_path {
+        if let Ok(mut file) = File::open(path) {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let head_len = (file_len as usize).min(SAMPLE_WINDOW_BYTES);
+            let mut head_buf = vec![0u8; head_len];
+            if head_len > 0 {
+                if let Ok(n) = file.read(&mut head_buf) {
+                    head_buf.truncate(n);
+                    collect_grounding_from_head_lines(
+                        head_buf.split(|&b| b == b'\n'),
+                        &mut first_timestamp,
+                        &mut sample_headers,
+                    );
+                    if file_len <= SAMPLE_WINDOW_BYTES as u64 {
+                        last_timestamp = find_last_timestamp_in_bytes(&head_buf, false);
+                    }
+                }
+            }
+
+            if file_len > SAMPLE_WINDOW_BYTES as u64 {
+                let tail_offset = -(SAMPLE_WINDOW_BYTES as i64);
+                if file.seek(SeekFrom::End(tail_offset)).is_ok() {
+                    let mut tail_buf = vec![0u8; SAMPLE_WINDOW_BYTES];
+                    if let Ok(n) = file.read(&mut tail_buf) {
+                        tail_buf.truncate(n);
+                        last_timestamp = find_last_timestamp_in_bytes(&tail_buf, true);
+                    }
+                }
+            }
+        }
+    } else if let Some(text) = raw_text {
+        collect_grounding_from_head_lines(
+            text.lines().map(str::as_bytes),
+            &mut first_timestamp,
+            &mut sample_headers,
+        );
+        for raw_line in text.lines().rev().take(400) {
+            let line = strip_line_ending_and_bom(raw_line.as_bytes(), false);
+            if let Some(ts) = LineTimestamp::detect_bytes(line) {
+                last_timestamp = Some(format_line_timestamp(&ts));
+                break;
+            }
+        }
+    }
+
+    SearchGroundingMeta {
+        first_timestamp,
+        last_timestamp,
+        top_exceptions: cleaned_exceptions,
+        sample_headers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1857,5 +2057,69 @@ java.lang.NullPointerException: budgetLimit is null\r\n\
         assert!(summary.timeline_preview.contains("SocketTimeoutException"));
         assert!(summary.timeline_preview.contains("BudgetFeignClient.java:74"));
         assert!(!summary.timeline_preview.contains("req-other"));
+    }
+
+    #[test]
+    fn validates_time_bounds_strictly() {
+        assert_eq!(validate_time_bound("10:30", false).unwrap(), Some("10:30".to_string()));
+        assert_eq!(
+            validate_time_bound("2026-12-05T10:30:45", true).unwrap(),
+            Some("2026-12-05 10:30:45".to_string())
+        );
+        assert_eq!(validate_time_bound("   ", false).unwrap(), None);
+        assert!(validate_time_bound("25:00", false).is_err());
+        assert!(validate_time_bound("10:75", true).is_err());
+        assert!(validate_time_bound("2026-13-01 10:00", false).is_err());
+        assert!(validate_time_bound("not-a-time", false).is_err());
+    }
+
+    #[test]
+    fn extracts_grounding_meta_with_sanitization_and_tail_sampling() {
+        let raw = "\u{FEFF}2026-12-05 10:00:01 INFO [http-nio-1] user phone=13812345678 ip=10.20.30.40\r\n\
+2026-12-05 10:15:20 WARN [http-nio-2] 预算服务响应缓慢\r\n\
+2026-12-05 10:45:59 ERROR [http-nio-3] Feign 调用超时\r\n";
+
+        let meta = extract_search_grounding_meta(
+            None,
+            Some(raw),
+            &[
+                "java.net.SocketTimeoutException".to_string(),
+                "ApplicationErrorLog".to_string(),
+                "SocketTimeoutException".to_string(),
+                "com.gov.UnifiedFeignInvokeException".to_string(),
+            ],
+        );
+        assert_eq!(meta.first_timestamp.as_deref(), Some("2026-12-05 10:00:01"));
+        assert_eq!(meta.last_timestamp.as_deref(), Some("2026-12-05 10:45:59"));
+        assert_eq!(
+            meta.top_exceptions,
+            vec![
+                "SocketTimeoutException".to_string(),
+                "UnifiedFeignInvokeException".to_string()
+            ]
+        );
+        assert_eq!(meta.sample_headers.len(), 3);
+        let joined = meta.sample_headers.join("\n");
+        assert!(!joined.contains("13812345678"));
+        assert!(!joined.contains("10.20.30.40"));
+        assert!(joined.contains("[PHONE_REDACTED]"));
+
+        // Large file (> 64KB) head + tail sampling
+        let tmp = env::temp_dir().join("log_pilot_grounding_large.log");
+        let mut big = String::from("2026-12-05 08:00:00 INFO startup\n");
+        for i in 0..1600 {
+            big.push_str(&format!(
+                "2026-12-05 09:00:00 INFO [worker-1] filler padding line number {i:04} abcdefghijklmnopqrstuvwxyz\n"
+            ));
+        }
+        big.push_str("2026-12-05 18:59:59 ERROR shutdown timeout\n");
+        fs::write(&tmp, &big).unwrap();
+
+        let file_meta = extract_search_grounding_meta(Some(&tmp), None, &[]);
+        assert_eq!(file_meta.first_timestamp.as_deref(), Some("2026-12-05 08:00:00"));
+        assert_eq!(file_meta.last_timestamp.as_deref(), Some("2026-12-05 18:59:59"));
+        assert!(!file_meta.sample_headers.is_empty());
+
+        let _ = fs::remove_file(&tmp);
     }
 }

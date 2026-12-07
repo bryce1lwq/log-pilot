@@ -32,17 +32,22 @@ import {
   Bookmark,
   Layers,
   Trash2,
+  Wand2,
+  AlertTriangle,
 } from "lucide-vue-next";
 import {
   exportFilteredLog,
   exportLogLinesByNumbers,
   exportLogSnippet,
+  generateAiSearchFilter,
   loadLogLinesByNumbers,
   pickSaveLogPath,
   readLogContext,
   searchLogKeywords,
 } from "../api/tauri";
 import type {
+  AiSearchFilterResult,
+  AppConfig,
   ErrorCluster,
   HighlightSpan,
   LogContextResult,
@@ -104,10 +109,18 @@ const IGNORED_TRACE_VALUES = new Set([
   "-",
 ]);
 
+const AI_FILTER_EXAMPLES = [
+  "查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新",
+  "排查空指针或数据库异常的 ERROR 日志",
+  "查找 WARN 级别的慢请求或重试日志，排除缓存和心跳",
+] as const;
+
 const props = defineProps<{
   filePath: string | null;
   rawText: string | null;
   fileName: string | null;
+  config: AppConfig;
+  clusters?: ErrorCluster[];
 }>();
 
 const emit = defineEmits<{
@@ -168,10 +181,37 @@ const draggingSplit = ref(false);
 const splitContainerRef = ref<HTMLElement | null>(null);
 const contextScrollRef = ref<HTMLElement | null>(null);
 const matchListRef = ref<HTMLElement | null>(null);
+const aiFilterInputRef = ref<HTMLInputElement | null>(null);
+
+const aiFilterOpen = ref(false);
+const aiFilterPrompt = ref("");
+const aiFilterLoading = ref(false);
+const aiFilterError = ref<string | null>(null);
+const aiFilterResult = ref<AiSearchFilterResult | null>(null);
 
 const hasLogSource = computed(
   () => Boolean(props.filePath?.trim()) || Boolean(props.rawText?.length)
 );
+
+const isOnlineAiConfigured = computed(() => {
+  if (props.config?.apiKey?.trim()) return true;
+  const base = props.config?.apiBaseUrl || "";
+  return /localhost|127\.0\.0\.1|\[::1\]/i.test(base);
+});
+
+const topExceptionNames = computed<string[]>(() => {
+  const list = props.clusters ?? [];
+  const names: string[] = [];
+  for (const c of list) {
+    const short = shortExceptionName(c.exceptionType).trim();
+    if (!short || short === "ApplicationErrorLog") continue;
+    if (!names.some((existing) => existing.toLowerCase() === short.toLowerCase())) {
+      names.push(short);
+      if (names.length >= 10) break;
+    }
+  }
+  return names;
+});
 
 const hasActiveFilters = computed(
   () =>
@@ -347,8 +387,66 @@ function resetFilters() {
   excludeQuery.value = "";
   timeStart.value = "";
   timeEnd.value = "";
+  aiFilterResult.value = null;
   if (query.value.trim() && hasLogSource.value) {
     handleSearch();
+  }
+}
+
+function toggleAiFilterPanel() {
+  aiFilterOpen.value = !aiFilterOpen.value;
+  aiFilterError.value = null;
+  if (aiFilterOpen.value) {
+    nextTick(() => {
+      aiFilterInputRef.value?.focus();
+    });
+  }
+}
+
+async function applyAiExample(example: string) {
+  aiFilterPrompt.value = example;
+  await handleGenerateAiFilter();
+}
+
+async function handleGenerateAiFilter() {
+  const prompt = aiFilterPrompt.value.trim();
+  if (!prompt) {
+    aiFilterError.value = "请输入自然语言描述，例如：查找 10:30 到 10:45 之间超时的 ERROR 日志";
+    return;
+  }
+  if (!hasLogSource.value) {
+    aiFilterError.value = "请先在左侧拖入日志文件、粘贴堆栈或加载演示样例";
+    return;
+  }
+
+  aiFilterLoading.value = true;
+  aiFilterError.value = null;
+  searchError.value = null;
+
+  try {
+    const res = await generateAiSearchFilter({
+      filePath: props.filePath,
+      rawText: props.rawText,
+      naturalQuery: prompt,
+      topExceptions: topExceptionNames.value,
+      config: props.config,
+    });
+
+    aiFilterResult.value = res;
+    activeClusterFocus.value = null;
+    query.value = res.query;
+    levelFilter.value = res.level;
+    excludeQuery.value = res.excludeQuery;
+    timeStart.value = res.timeStart;
+    timeEnd.value = res.timeEnd;
+    useRegex.value = res.useRegex;
+    caseSensitive.value = res.caseSensitive;
+
+    await handleSearch();
+  } catch (err) {
+    aiFilterError.value = String(err);
+  } finally {
+    aiFilterLoading.value = false;
   }
 }
 
@@ -391,6 +489,8 @@ function clearClusterFocus() {
 /** 清空当前搜索结果（保留关键字与筛选条件，便于调整后重新检索） */
 function clearSearchResults() {
   clearClusterFocus();
+  aiFilterResult.value = null;
+  aiFilterError.value = null;
   bookmarkedLines.value = [];
   activeBookmarkCursor.value = -1;
 }
@@ -417,6 +517,8 @@ async function inspectCluster(cluster: ErrorCluster) {
   excludeQuery.value = "";
   timeStart.value = "";
   timeEnd.value = "";
+  aiFilterResult.value = null;
+  aiFilterError.value = null;
   searchError.value = null;
   contextError.value = null;
   selectedSelectionText.value = "";
@@ -600,6 +702,8 @@ watch(
     selectedSelectionText.value = "";
     clearRangeSelection();
     clearBookmarks();
+    aiFilterResult.value = null;
+    aiFilterError.value = null;
     contextResult.value = null;
     contextError.value = null;
   }
@@ -1086,6 +1190,23 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          type="button"
+          title="用自然语言描述筛选意图，AI 自动翻译为检索条件并回填"
+          :disabled="!hasLogSource"
+          class="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+          :class="
+            aiFilterOpen
+              ? 'border-violet-500 bg-violet-600 text-white shadow-sm hover:bg-violet-500'
+              : 'border-violet-300 dark:border-violet-500/45 bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-500/25'
+          "
+          @click="toggleAiFilterPanel"
+        >
+          <Loader2 v-if="aiFilterLoading" class="h-3.5 w-3.5 animate-spin" />
+          <Wand2 v-else class="h-3.5 w-3.5" />
+          AI 生成筛选
+        </button>
+
+        <button
           v-if="searchResult || searchError || activeClusterFocus || contextResult"
           type="button"
           title="清空搜索结果"
@@ -1118,6 +1239,109 @@ onBeforeUnmount(() => {
           >
             <CornerDownRight class="h-3.5 w-3.5" />
           </button>
+        </div>
+      </div>
+
+      <!-- AI Natural Language Filter Bar -->
+      <div
+        v-if="aiFilterOpen"
+        class="rounded-lg border border-violet-200 dark:border-violet-500/35 bg-violet-50/70 dark:bg-violet-950/25 p-2.5 space-y-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Sparkles class="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+            <span class="font-semibold text-violet-800 dark:text-violet-200">
+              AI 帮写检索表达式
+            </span>
+            <span
+              class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+              :class="
+                isOnlineAiConfigured
+                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                  : 'bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+              "
+            >
+              {{
+                isOnlineAiConfigured
+                  ? `AI 语义翻译 · ${config.modelName || "已配置模型"}`
+                  : "离线规则兜底（配置 API Key 可启用完整 AI）"
+              }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <span
+              class="hidden xl:inline text-[10px] text-slate-500 dark:text-slate-400"
+            >
+              仅发送时间范围、高频异常名与脱敏日志头，不上传原始日志正文
+            </span>
+            <button
+              type="button"
+              title="收起 AI 筛选条"
+              class="rounded p-0.5 text-slate-400 hover:bg-violet-100 hover:text-slate-700 dark:hover:bg-violet-900/40 dark:hover:text-slate-200"
+              @click="aiFilterOpen = false"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div
+            class="flex flex-1 min-w-[240px] items-center gap-2 rounded-lg border border-violet-300/90 dark:border-violet-500/40 bg-white dark:bg-slate-950 px-3 py-1.5 focus-within:border-violet-500 focus-within:ring-1 focus-within:ring-violet-500/30"
+          >
+            <Wand2 class="h-3.5 w-3.5 shrink-0 text-violet-500 dark:text-violet-400" />
+            <input
+              ref="aiFilterInputRef"
+              v-model="aiFilterPrompt"
+              type="text"
+              placeholder="描述想查的日志，如：查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新"
+              class="w-full min-w-0 bg-transparent text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
+              :disabled="aiFilterLoading"
+              @keydown.enter="handleGenerateAiFilter"
+              @keydown.esc="aiFilterOpen = false"
+            />
+            <button
+              v-if="aiFilterPrompt && !aiFilterLoading"
+              type="button"
+              class="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              @click="aiFilterPrompt = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            :disabled="aiFilterLoading || !hasLogSource || !aiFilterPrompt.trim()"
+            class="flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+            @click="handleGenerateAiFilter"
+          >
+            <Loader2 v-if="aiFilterLoading" class="h-3.5 w-3.5 animate-spin" />
+            <Sparkles v-else class="h-3.5 w-3.5" />
+            {{ aiFilterLoading ? "生成中..." : "生成并检索" }}
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span class="text-slate-500 dark:text-slate-400">示例：</span>
+          <button
+            v-for="example in AI_FILTER_EXAMPLES"
+            :key="example"
+            type="button"
+            :disabled="aiFilterLoading || !hasLogSource"
+            class="max-w-full truncate rounded-full border border-violet-200 dark:border-violet-500/30 bg-white/80 dark:bg-slate-900/70 px-2.5 py-0.5 text-slate-600 dark:text-slate-300 transition hover:border-violet-400 hover:bg-violet-100/70 hover:text-violet-800 dark:hover:border-violet-400/60 dark:hover:bg-violet-500/20 dark:hover:text-violet-200 disabled:opacity-50"
+            @click="applyAiExample(example)"
+          >
+            {{ example }}
+          </button>
+        </div>
+
+        <div
+          v-if="aiFilterError"
+          class="flex items-center gap-1.5 rounded-md border border-rose-300/80 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <AlertCircle class="h-3.5 w-3.5 shrink-0" />
+          <span class="min-w-0 flex-1 break-words">{{ aiFilterError }}</span>
         </div>
       </div>
 
@@ -1231,6 +1455,52 @@ onBeforeUnmount(() => {
           @click="clearHistory"
         >
           清空
+        </button>
+      </div>
+
+      <!-- AI Backfill Explanation Banner (Human-in-the-loop transparency) -->
+      <div
+        v-if="aiFilterResult"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/35 bg-violet-50/85 dark:bg-violet-500/10 px-3 py-1.5 text-[11px]"
+      >
+        <div
+          class="flex min-w-0 flex-wrap items-center gap-1.5 text-violet-900 dark:text-violet-200"
+        >
+          <Sparkles
+            class="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400"
+          />
+          <span
+            class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+            :class="
+              aiFilterResult.offlineFallback
+                ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                : 'bg-violet-100 text-violet-700 dark:bg-violet-500/25 dark:text-violet-200'
+            "
+          >
+            {{ aiFilterResult.offlineFallback ? "离线规则已回填" : "AI 已回填" }}
+          </span>
+          <span class="break-words">{{ aiFilterResult.explanation }}</span>
+          <span
+            v-for="(warn, wIdx) in aiFilterResult.warnings"
+            :key="wIdx"
+            class="inline-flex items-center gap-1 rounded bg-amber-100 dark:bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300"
+          >
+            <AlertTriangle class="h-3 w-3 shrink-0" />
+            {{ warn }}
+          </span>
+          <span
+            class="hidden xl:inline text-[10px] text-violet-600/75 dark:text-violet-300/70"
+          >
+            · 可随时微调上方条件并回车重查
+          </span>
+        </div>
+        <button
+          type="button"
+          title="关闭说明"
+          class="inline-flex shrink-0 items-center rounded-md p-0.5 text-violet-600 dark:text-violet-300 transition hover:bg-violet-100 dark:hover:bg-violet-500/20"
+          @click="aiFilterResult = null"
+        >
+          <X class="h-3.5 w-3.5" />
         </button>
       </div>
 

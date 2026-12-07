@@ -1,6 +1,7 @@
 use crate::models::{
-    AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult, LogScanResult,
-    PreparedContext, SqlGuardReport, StreamChunkEvent, TraceTimelineSummary,
+    AiSearchFilterResult, AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult,
+    LogScanResult, PreparedContext, SearchGroundingMeta, SqlGuardReport, StreamChunkEvent,
+    TraceTimelineSummary,
 };
 use crate::sanitizer;
 use futures_util::StreamExt;
@@ -1298,6 +1299,748 @@ LIMIT 50;
     emit_offline_markdown(&demo_markdown, emit).await
 }
 
+pub const SEARCH_FILTER_SYSTEM_PROMPT: &str = r#"你是 LogPilot 本地大日志检索引擎的「自然语言转检索条件（Text-to-Filter）」翻译器。
+你的任务是将用户的中文/英文自然语言意图，精准翻译为与本机 Rust 检索引擎字段严格对应的单个 JSON 对象，禁止输出任何 JSON 以外的解释文字或 Markdown 段落。
+
+请严格输出如下 JSON 结构（所有字段必须存在）：
+{
+  "query": "关键词1|关键词2",
+  "level": "ERROR",
+  "excludeQuery": "排除词1,排除词2",
+  "timeStart": "10:30",
+  "timeEnd": "10:45",
+  "useRegex": false,
+  "caseSensitive": false,
+  "explanation": "一句话说明筛选条件"
+}
+
+字段与引擎规则：
+1. query：
+   - 引擎在普通模式下（useRegex=false）原生支持用竖线 `|` 分隔多个关键词做 OR 匹配且分色高亮（SIMD Aho-Corasick 极速检索）。
+   - 除非确实需要正则语法（如数字区间、模糊模式 `cost=[5-9]\d{3}`），否则一律保持 `"useRegex": false`，直接用 `|` 拼接 2~6 个高价值关键词。
+   - 请结合上下文中提供的「高频异常词表」与日志样例，将中文故障描述适当做中英文同义扩写（例如“超时”扩写为 `timeout|SocketTimeoutException`，“空指针”扩写为 `NullPointerException`，“报销单”提取核心词 `报销`），避免输出冗长自然语言句子。
+   - 若用户仅要求按日志级别或时间范围过滤，query 设为空字符串 `""`。
+2. level：
+   - 仅允许以下 5 个枚举值之一：`""`、`"ERROR"`、`"WARN"`、`"INFO"`、`"DEBUG"`。
+   - 若用户未限定日志级别，设为 `""`。
+3. excludeQuery：
+   - 多个排除词使用英文逗号 `,` 分隔（如 `"heartbeat,心跳,cache,缓存刷新"`）；无排除需求时设为 `""`。
+4. timeStart / timeEnd：
+   - 仅支持 `"HH:MM"`、`"HH:MM:SS"` 或 `"YYYY-MM-DD HH:MM:SS"` 格式（如 `"10:30"`、`"10:45"`）；若用户未提及时间范围，设为 `""`。
+5. useRegex：布尔值，默认 `false`；若为 `true`，必须保证 `query` 是合法的 Rust `regex` 语法（不支持前后查找 lookaround）。
+6. caseSensitive：布尔值，默认 `false`，仅在用户明确要求区分大小写时设为 `true`。
+7. explanation：一句简明中文说明（15~60字），概括本次生成的检索条件，便于用户核对与微调。"#;
+
+pub fn build_search_filter_prompt(
+    natural_query: &str,
+    grounding: &SearchGroundingMeta,
+) -> (String, String) {
+    let time_anchor = match (&grounding.first_timestamp, &grounding.last_timestamp) {
+        (Some(start), Some(end)) if start != end => format!("{start} ~ {end}"),
+        (Some(start), _) => start.clone(),
+        (_, Some(end)) => end.clone(),
+        _ => "未检测到明确时间戳".to_string(),
+    };
+
+    let exc_list = if grounding.top_exceptions.is_empty() {
+        "暂无已聚类异常".to_string()
+    } else {
+        grounding.top_exceptions.join(", ")
+    };
+
+    let samples_block = if grounding.sample_headers.is_empty() {
+        "（暂无日志头样本）".to_string()
+    } else {
+        grounding.sample_headers.join("\n")
+    };
+
+    let user_prompt = format!(
+        "### 用户自然语言检索意图\n{}\n\n### 当前日志脱敏上下文锚点（不含原始正文）\n- 日志时间范围：{}\n- 高频异常类名（Top 10）：{}\n- 日志头格式样例（已脱敏）：\n```text\n{}\n```\n\n请直接输出严格 JSON 对象：",
+        natural_query.trim(),
+        time_anchor,
+        exc_list,
+        samples_block
+    );
+
+    (SEARCH_FILTER_SYSTEM_PROMPT.to_string(), user_prompt)
+}
+
+static THINK_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
+static JSON_FENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)```(?:json)?\s*(.*?)\s*```").unwrap());
+static SINGLE_DIGIT_HOUR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{4}-\d{2}-\d{2}\s+)?(\d):(\d{2}(?::\d{2})?)$").unwrap());
+
+fn extract_json_object_str(raw: &str) -> Option<String> {
+    let without_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let without_think = THINK_TAG_RE.replace_all(without_bom, "");
+    let trimmed = without_think.trim();
+
+    let candidate = if let Some(caps) = JSON_FENCE_RE.captures(trimmed) {
+        caps.get(1).map(|m| m.as_str().trim()).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+
+    if candidate.starts_with('{') && candidate.ends_with('}') {
+        return Some(candidate.to_string());
+    }
+
+    // Locate the first balanced JSON object while respecting string literals and escapes
+    let bytes = candidate.as_bytes();
+    let mut start_idx: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if start_idx.is_none() {
+                    start_idx = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(s) = start_idx {
+                            return Some(candidate[s..=idx].to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn normalize_time_candidate(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .replace('：', ":")
+        .replace('T', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(caps) = SINGLE_DIGIT_HOUR_RE.captures(&cleaned) {
+        let date_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let h = &caps[2];
+        let rest = &caps[3];
+        format!("{date_prefix}0{h}:{rest}")
+    } else {
+        cleaned
+    }
+}
+
+fn normalize_level_enum(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "ALL" | "ANY" | "NONE" => Ok(String::new()),
+        "ERROR" | "ERR" | "FATAL" | "SEVERE" | "E" => Ok("ERROR".to_string()),
+        "WARN" | "WARNING" | "W" => Ok("WARN".to_string()),
+        "INFO" | "I" => Ok("INFO".to_string()),
+        "DEBUG" | "TRACE" | "D" => Ok("DEBUG".to_string()),
+        _ if trimmed == "全部" => Ok(String::new()),
+        _ => Err(trimmed.to_string()),
+    }
+}
+
+fn normalize_exclude_terms(raw: &str) -> String {
+    let mut deduped: Vec<String> = Vec::new();
+    for part in raw.split(|c| matches!(c, ',' | '，' | '、' | ';' | '；' | '\n' | '\r')) {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !deduped.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            deduped.push(t.to_string());
+        }
+    }
+    deduped.join(",")
+}
+
+fn read_json_string_or_list(v: &serde_json::Value, keys: &[&str], joiner: &str) -> String {
+    for key in keys {
+        if let Some(val) = v.get(*key) {
+            if let Some(s) = val.as_str() {
+                return s.trim().to_string();
+            }
+            if let Some(arr) = val.as_array() {
+                let items: Vec<String> = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if !items.is_empty() {
+                    return items.join(joiner);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn read_json_bool(v: &serde_json::Value, keys: &[&str]) -> bool {
+    for key in keys {
+        if let Some(val) = v.get(*key) {
+            if let Some(b) = val.as_bool() {
+                return b;
+            }
+            if let Some(s) = val.as_str() {
+                return matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            }
+        }
+    }
+    false
+}
+
+fn build_fallback_explanation(res: &AiSearchFilterResult) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !res.time_start.is_empty() || !res.time_end.is_empty() {
+        let start = if res.time_start.is_empty() {
+            "开始"
+        } else {
+            res.time_start.as_str()
+        };
+        let end = if res.time_end.is_empty() {
+            "结束"
+        } else {
+            res.time_end.as_str()
+        };
+        parts.push(format!("{start}~{end}"));
+    }
+    if !res.level.is_empty() {
+        parts.push(format!("{} 级别", res.level));
+    }
+    let prefix = if parts.is_empty() {
+        "筛选日志".to_string()
+    } else {
+        format!("筛选 {} 的日志", parts.join(" "))
+    };
+    let mut details = vec![prefix];
+    if !res.query.is_empty() {
+        let mode = if res.use_regex { "正则匹配" } else { "匹配" };
+        details.push(format!("{mode}「{}」", res.query));
+    }
+    if !res.exclude_query.is_empty() {
+        details.push(format!("排除「{}」", res.exclude_query));
+    }
+    details.join("，")
+}
+
+pub fn parse_and_validate_ai_search_filter(raw_output: &str) -> Result<AiSearchFilterResult, String> {
+    let json_str = extract_json_object_str(raw_output).ok_or_else(|| {
+        "AI 返回内容未包含合法的 JSON 筛选对象，请重试或换一种描述".to_string()
+    })?;
+
+    let v: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| format!("解析 AI 返回的检索 JSON 失败: {e}"))?;
+
+    if !v.is_object() {
+        return Err("AI 返回的检索结果不是 JSON 对象".to_string());
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+
+    let query = read_json_string_or_list(&v, &["query", "keyword", "keywords"], "|");
+    let raw_level = read_json_string_or_list(&v, &["level", "logLevel"], "");
+    let level = match normalize_level_enum(&raw_level) {
+        Ok(valid) => valid,
+        Err(invalid) => {
+            warnings.push(format!("已忽略不支持的日志级别「{invalid}」"));
+            String::new()
+        }
+    };
+
+    let raw_exclude = read_json_string_or_list(&v, &["excludeQuery", "exclude_query", "exclude"], ",");
+    let exclude_query = normalize_exclude_terms(&raw_exclude);
+
+    let raw_start = read_json_string_or_list(&v, &["timeStart", "time_start"], "");
+    let time_start = if raw_start.is_empty() {
+        String::new()
+    } else {
+        let norm = normalize_time_candidate(&raw_start);
+        match crate::log_searcher::validate_time_bound(&norm, false) {
+            Ok(Some(valid)) => valid,
+            Ok(None) => String::new(),
+            Err(_) => {
+                warnings.push(format!("起始时间「{raw_start}」格式无效，已自动忽略"));
+                String::new()
+            }
+        }
+    };
+
+    let raw_end = read_json_string_or_list(&v, &["timeEnd", "time_end"], "");
+    let time_end = if raw_end.is_empty() {
+        String::new()
+    } else {
+        let norm = normalize_time_candidate(&raw_end);
+        match crate::log_searcher::validate_time_bound(&norm, true) {
+            Ok(Some(valid)) => valid,
+            Ok(None) => String::new(),
+            Err(_) => {
+                warnings.push(format!("结束时间「{raw_end}」格式无效，已自动忽略"));
+                String::new()
+            }
+        }
+    };
+
+    let mut use_regex = read_json_bool(&v, &["useRegex", "use_regex"]);
+    if use_regex && !query.is_empty() && Regex::new(&query).is_err() {
+        use_regex = false;
+        warnings.push("AI 生成的正则表达式存在语法问题，已自动降级为普通关键字匹配".to_string());
+    }
+
+    let case_sensitive = read_json_bool(&v, &["caseSensitive", "case_sensitive"]);
+    let explanation = read_json_string_or_list(&v, &["explanation", "summary", "reason"], " ");
+
+    if query.is_empty()
+        && level.is_empty()
+        && exclude_query.is_empty()
+        && time_start.is_empty()
+        && time_end.is_empty()
+    {
+        return Err("AI 未生成有效的检索条件，请补充关键字、日志级别或时间范围后重试".to_string());
+    }
+
+    let mut result = AiSearchFilterResult {
+        query,
+        level,
+        exclude_query,
+        time_start,
+        time_end,
+        use_regex,
+        case_sensitive,
+        explanation,
+        warnings,
+        offline_fallback: false,
+    };
+    if result.explanation.is_empty() {
+        result.explanation = build_fallback_explanation(&result);
+    }
+    Ok(result)
+}
+
+static OFFLINE_TIME_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)\s*(?:到|至|~|～|—|–|-)\s*(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)",
+    )
+    .unwrap()
+});
+static OFFLINE_TIME_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:从\s*)?(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)\s*(?:之后|以后|开始|起|往后)",
+    )
+    .unwrap()
+});
+static OFFLINE_TIME_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:到\s*)?(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)\s*(?:之前|以前|为止|止|往前)",
+    )
+    .unwrap()
+});
+static OFFLINE_EXCLUDE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:排除|不包含|去掉|过滤掉|忽略|不要|除了)\s*([^，,。；;\n]+)").unwrap()
+});
+static OFFLINE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'“「『`]([^"'”」』`\n]{1,80})["'”」』`]"#).unwrap()
+});
+static OFFLINE_ASCII_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z][A-Za-z0-9_.-]{1,60}\b|\b\d{3,24}\b").unwrap());
+static OFFLINE_LEVEL_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(ERROR|FATAL|WARN|WARNING|INFO|DEBUG|TRACE)\b").unwrap()
+});
+static OFFLINE_CN_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\u{4e00}-\u{9fff}]{2,12}").unwrap());
+
+fn push_unique_ci(list: &mut Vec<String>, item: &str) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn expand_offline_exclude_term(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("日志")
+        .trim_end_matches("记录")
+        .trim_end_matches("信息")
+        .trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let synonym_map: &[(&str, &[&str])] = &[
+        ("心跳", &["heartbeat", "心跳"]),
+        ("缓存刷新", &["cache", "缓存刷新"]),
+        ("缓存", &["cache", "缓存"]),
+        ("健康检查", &["health", "健康检查"]),
+        ("定时任务", &["schedule", "定时任务"]),
+        ("探活", &["probe", "ping", "探活"]),
+        ("监控", &["metrics", "actuator", "监控"]),
+    ];
+    let mut matched = false;
+    for (needle, synonyms) in synonym_map {
+        if trimmed.contains(needle) {
+            for s in *synonyms {
+                push_unique_ci(out, s);
+            }
+            matched = true;
+        }
+    }
+    if !matched {
+        push_unique_ci(out, trimmed);
+    }
+}
+
+/// Offline lightweight rule-based Text-to-Filter fallback when no API Key is configured.
+pub fn generate_search_filter_offline(
+    natural_query: &str,
+    grounding: &SearchGroundingMeta,
+) -> Result<AiSearchFilterResult, String> {
+    let input = natural_query.trim();
+    if input.is_empty() {
+        return Err("请输入自然语言检索描述".to_string());
+    }
+
+    let mut remaining = input.to_string();
+    let mut time_start = String::new();
+    let mut time_end = String::new();
+
+    // 1. Extract time range or single time bounds
+    if let Some(caps) = OFFLINE_TIME_RANGE_RE.captures(&remaining) {
+        let d1 = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let t1 = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let d2 = caps.get(3).map(|m| m.as_str()).unwrap_or(d1);
+        let t2 = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+        let cand_start = normalize_time_candidate(&if d1.is_empty() {
+            t1.to_string()
+        } else {
+            format!("{d1} {t1}")
+        });
+        let cand_end = normalize_time_candidate(&if d2.is_empty() {
+            t2.to_string()
+        } else {
+            format!("{d2} {t2}")
+        });
+        if let Ok(Some(valid)) = crate::log_searcher::validate_time_bound(&cand_start, false) {
+            time_start = valid;
+        }
+        if let Ok(Some(valid)) = crate::log_searcher::validate_time_bound(&cand_end, true) {
+            time_end = valid;
+        }
+        if let Some(m) = caps.get(0) {
+            remaining.replace_range(m.range(), " ");
+        }
+    } else {
+        if let Some(caps) = OFFLINE_TIME_START_RE.captures(&remaining) {
+            let d = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let t = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let cand = normalize_time_candidate(&if d.is_empty() {
+                t.to_string()
+            } else {
+                format!("{d} {t}")
+            });
+            if let Ok(Some(valid)) = crate::log_searcher::validate_time_bound(&cand, false) {
+                time_start = valid;
+            }
+            if let Some(m) = caps.get(0) {
+                remaining.replace_range(m.range(), " ");
+            }
+        }
+        if let Some(caps) = OFFLINE_TIME_END_RE.captures(&remaining) {
+            let d = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let t = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let cand = normalize_time_candidate(&if d.is_empty() {
+                t.to_string()
+            } else {
+                format!("{d} {t}")
+            });
+            if let Ok(Some(valid)) = crate::log_searcher::validate_time_bound(&cand, true) {
+                time_end = valid;
+            }
+            if let Some(m) = caps.get(0) {
+                remaining.replace_range(m.range(), " ");
+            }
+        }
+    }
+
+    // 2. Extract exclusion clauses
+    let mut exclude_terms: Vec<String> = Vec::new();
+    let exclude_matches: Vec<(std::ops::Range<usize>, String)> = OFFLINE_EXCLUDE_RE
+        .captures_iter(&remaining)
+        .filter_map(|caps| {
+            let full = caps.get(0)?.range();
+            let body = caps.get(1)?.as_str().to_string();
+            Some((full, body))
+        })
+        .collect();
+    for (range, body) in exclude_matches.into_iter().rev() {
+        for piece in body.split(|c| matches!(c, '和' | '与' | '及' | '、' | ',' | '，' | '或' | '/' | ' ')) {
+            let clean = piece.trim();
+            if !clean.is_empty() {
+                expand_offline_exclude_term(clean, &mut exclude_terms);
+            }
+        }
+        remaining.replace_range(range, " ");
+    }
+    let exclude_query = exclude_terms.join(",");
+
+    // 3. Detect case sensitivity hint
+    let case_sensitive = remaining.contains("区分大小写");
+    remaining = remaining.replace("区分大小写", " ");
+
+    // 4. Detect log level
+    let mut level = String::new();
+    if let Some(caps) = OFFLINE_LEVEL_TOKEN_RE.captures(&remaining) {
+        if let Ok(norm) = normalize_level_enum(&caps[1]) {
+            level = norm;
+        }
+        if let Some(m) = caps.get(0) {
+            remaining.replace_range(m.range(), " ");
+        }
+    } else if remaining.contains("错误日志")
+        || remaining.contains("报错日志")
+        || remaining.contains("异常日志")
+        || remaining.contains("错误")
+        || remaining.contains("报错")
+        || remaining.contains("严重")
+    {
+        level = "ERROR".to_string();
+    } else if remaining.contains("告警") || remaining.contains("警告") {
+        level = "WARN".to_string();
+    } else if remaining.contains("调试") {
+        level = "DEBUG".to_string();
+    }
+
+    // 5. Extract keywords & synonym expansion
+    let mut keywords: Vec<String> = Vec::new();
+
+    // 5a. Quoted exact phrases
+    let quoted_spans: Vec<(std::ops::Range<usize>, String)> = OFFLINE_QUOTED_RE
+        .captures_iter(&remaining)
+        .filter_map(|caps| Some((caps.get(0)?.range(), caps.get(1)?.as_str().trim().to_string())))
+        .collect();
+    for (range, phrase) in quoted_spans.into_iter().rev() {
+        push_unique_ci(&mut keywords, &phrase);
+        remaining.replace_range(range, " ");
+    }
+
+    // 5b. Chinese fault concept expansions + grounding exception alignment
+    let concept_rules: &[(&[&str], &[&str], &[&str])] = &[
+        (&["超时", "响应慢"], &["timeout", "SocketTimeoutException"], &["Timeout"]),
+        (&["空指针"], &["NullPointerException", "NPE"], &["NullPointer"]),
+        (&["连接池"], &["Hikari", "Pool"], &["Connection", "Pool"]),
+        (&["连接拒绝", "连不上"], &["ConnectException", "Connection refused"], &["Connect"]),
+        (&["死锁"], &["Deadlock"], &["Deadlock", "Lock"]),
+        (&["内存溢出"], &["OutOfMemoryError", "OOM"], &["OutOfMemory"]),
+        (&["数据库", "建表", "sql报错"], &["SQLException", "SQL"], &["SQL", "DataAccess", "MyBatis"]),
+        (&["鉴权", "无权限", "未授权"], &["Unauthorized", "Forbidden", "401", "403"], &["Auth", "AccessDenied"]),
+        (&["熔断", "降级"], &["CircuitBreaker", "Fallback"], &["Circuit", "Fallback"]),
+        (&["慢请求", "耗时"], &["cost", "elapsed", "耗时"], &[]),
+        (&["重试"], &["retry", "重试"], &["Retry"]),
+    ];
+
+    let mut matched_cn_concepts: Vec<&str> = Vec::new();
+    for (triggers, base_terms, exc_hints) in concept_rules {
+        if triggers.iter().any(|t| remaining.contains(t)) {
+            for t in *triggers {
+                if remaining.contains(t) {
+                    matched_cn_concepts.push(t);
+                }
+            }
+            for term in *base_terms {
+                push_unique_ci(&mut keywords, term);
+            }
+            for exc in &grounding.top_exceptions {
+                if exc_hints
+                    .iter()
+                    .any(|h| exc.to_ascii_lowercase().contains(&h.to_ascii_lowercase()))
+                {
+                    push_unique_ci(&mut keywords, exc);
+                }
+            }
+        }
+    }
+
+    // 5c. ASCII technical tokens (Feign, Redis, TraceId, error codes, etc.)
+    for m in OFFLINE_ASCII_TOKEN_RE.find_iter(&remaining) {
+        let tok = m.as_str();
+        if matches!(
+            tok.to_ascii_uppercase().as_str(),
+            "ERROR" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE" | "FATAL" | "LOG"
+        ) {
+            continue;
+        }
+        push_unique_ci(&mut keywords, tok);
+        for exc in &grounding.top_exceptions {
+            if exc.to_ascii_lowercase().contains(&tok.to_ascii_lowercase()) {
+                push_unique_ci(&mut keywords, exc);
+            }
+        }
+    }
+
+    // 5d. Strip filler/stop phrases and extract remaining meaningful Chinese domain nouns
+    let mut cn_clean = remaining.clone();
+    for concept in matched_cn_concepts {
+        cn_clean = cn_clean.replace(concept, " ");
+    }
+    let filler_phrases = [
+        "错误日志", "报错日志", "异常日志", "告警日志", "警告日志", "调试日志", "全部日志",
+        "所有日志", "相关日志", "之间", "期间", "以内", "左右", "帮我找", "帮我查", "帮我搜",
+        "请查找", "查找", "查询", "搜索", "筛选", "过滤", "找出", "查看", "定位", "排查",
+        "或者", "以及", "并且", "包含", "含有", "出现", "发生", "引起", "导致", "有关", "相关",
+        "级别", "错误", "报错", "异常", "失败", "告警", "警告", "调试", "日志", "记录", "信息",
+        "所有", "全部", "最近", "刚才", "一下", "一下的", "的", "中", "里", "或", "和", "与",
+    ];
+    for phrase in filler_phrases {
+        cn_clean = cn_clean.replace(phrase, " ");
+    }
+    for m in OFFLINE_CN_WORD_RE.find_iter(&cn_clean) {
+        let mut word = m.as_str().trim();
+        if word.ends_with('单') && word.chars().count() >= 3 {
+            word = word.trim_end_matches('单');
+        }
+        if word.chars().count() >= 2 {
+            push_unique_ci(&mut keywords, word);
+        }
+    }
+
+    // Keep keyword list concise (top 8 terms)
+    keywords.truncate(8);
+    let query = keywords.join("|");
+
+    if query.is_empty()
+        && level.is_empty()
+        && exclude_query.is_empty()
+        && time_start.is_empty()
+        && time_end.is_empty()
+    {
+        return Err("未能从描述中提取出有效检索条件，请尝试补充关键词、日志级别或时间窗口".to_string());
+    }
+
+    let mut result = AiSearchFilterResult {
+        query,
+        level,
+        exclude_query,
+        time_start,
+        time_end,
+        use_regex: false,
+        case_sensitive,
+        explanation: String::new(),
+        warnings: Vec::new(),
+        offline_fallback: true,
+    };
+    let base_exp = build_fallback_explanation(&result);
+    result.explanation = format!("{base_exp}（离线规则解析，配置 API Key 后可启用 AI 语义扩写）");
+    Ok(result)
+}
+
+pub async fn generate_search_filter(
+    config: &AppConfig,
+    natural_query: &str,
+    grounding: &SearchGroundingMeta,
+) -> Result<AiSearchFilterResult, String> {
+    let trimmed_input = natural_query.trim();
+    if trimmed_input.is_empty() {
+        return Err("请输入自然语言检索描述".to_string());
+    }
+
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return generate_search_filter_offline(trimmed_input, grounding);
+    }
+
+    let endpoint = resolve_chat_completions_endpoint(&config.api_base_url)?;
+    let model = config.model_name.trim();
+    if model.is_empty() {
+        return Err("Model Name 不能为空，请在「设置」中填写模型名称".to_string());
+    }
+
+    let (system_prompt, user_prompt) = build_search_filter_prompt(trimmed_input, grounding);
+    let mut payload = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    if supports_custom_temperature(model) {
+        payload["temperature"] = json!(0.1);
+    }
+
+    let client = build_http_client(45)?;
+    let mut req = client
+        .post(&endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&payload);
+
+    if !config.api_key.trim().is_empty() {
+        req = req.bearer_auth(config.api_key.trim());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求大模型生成筛选条件失败: {}", format_reqwest_error(&e)))?;
+
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取大模型响应失败: {}", format_reqwest_error(&e)))?;
+
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|v| extract_api_error(&v))
+            .unwrap_or_else(|| body_text.chars().take(300).collect());
+        return Err(format!("大模型返回异常状态 ({status}): {detail}"));
+    }
+
+    let v: serde_json::Value = serde_json::from_str(&body_text).map_err(|_| {
+        let snippet: String = body_text.chars().take(200).collect();
+        format!("大模型接口返回了非 JSON 响应: {snippet}")
+    })?;
+
+    if let Some(api_err) = extract_api_error(&v) {
+        return Err(format!("大模型接口返回错误: {api_err}"));
+    }
+
+    let content = extract_content_value(&v["choices"][0]["message"]["content"])
+        .or_else(|| extract_content_value(&v["choices"][0]["delta"]["content"]))
+        .unwrap_or_default();
+
+    if content.trim().is_empty() {
+        return Err("大模型返回内容为空，请重试或检查模型配置".to_string());
+    }
+
+    parse_and_validate_ai_search_filter(&content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,5 +2304,102 @@ DELETE FROM t_expense_bill WHERE id = 1;
         assert_eq!(parsed.full_report, "");
         assert_eq!(parsed.sanitized_stack, "");
         assert_eq!(parsed.note, "");
+    }
+
+    #[test]
+    fn parses_ai_search_filter_with_think_tags_and_json_fence() {
+        let raw = "<think>分析用户需求并映射到字段</think>\r\n```json\r\n{\r\n  \"query\": \"报销|timeout|SocketTimeoutException|Feign\",\r\n  \"level\": \"error\",\r\n  \"excludeQuery\": \"heartbeat，心跳、cache,缓存刷新\",\r\n  \"timeStart\": \"10:30\",\r\n  \"timeEnd\": \"10:45\",\r\n  \"useRegex\": false,\r\n  \"caseSensitive\": false,\r\n  \"explanation\": \"筛选 10:30~10:45 的 ERROR 日志，匹配报销/超时/Feign，并排除心跳与缓存刷新\"\r\n}\r\n```";
+        let res = parse_and_validate_ai_search_filter(raw).unwrap();
+        assert_eq!(res.query, "报销|timeout|SocketTimeoutException|Feign");
+        assert_eq!(res.level, "ERROR");
+        assert_eq!(res.exclude_query, "heartbeat,心跳,cache,缓存刷新");
+        assert_eq!(res.time_start, "10:30");
+        assert_eq!(res.time_end, "10:45");
+        assert!(!res.use_regex);
+        assert!(!res.case_sensitive);
+        assert!(res.warnings.is_empty());
+        assert!(!res.offline_fallback);
+    }
+
+    #[test]
+    fn validates_ai_filter_and_downgrades_invalid_regex_and_fields() {
+        let raw = r#"{
+            "query": "(unclosed_regex[",
+            "level": "CRITICAL",
+            "excludeQuery": ["heartbeat", "cache"],
+            "timeStart": "9:30",
+            "timeEnd": "25:99",
+            "useRegex": true,
+            "caseSensitive": false,
+            "explanation": ""
+        }"#;
+        let res = parse_and_validate_ai_search_filter(raw).unwrap();
+        assert_eq!(res.query, "(unclosed_regex[");
+        assert_eq!(res.level, "");
+        assert_eq!(res.exclude_query, "heartbeat,cache");
+        assert_eq!(res.time_start, "09:30");
+        assert_eq!(res.time_end, "");
+        assert!(!res.use_regex);
+        assert_eq!(res.warnings.len(), 3);
+        assert!(!res.explanation.is_empty());
+    }
+
+    #[test]
+    fn offline_rule_fallback_translates_roadmap_example_and_searches_cleanly() {
+        let grounding = SearchGroundingMeta {
+            first_timestamp: Some("2026-12-05 10:00:00".to_string()),
+            last_timestamp: Some("2026-12-05 11:00:00".to_string()),
+            top_exceptions: vec![
+                "SocketTimeoutException".to_string(),
+                "UnifiedFeignInvokeException".to_string(),
+            ],
+            sample_headers: vec![
+                "2026-12-05 10:32:01 ERROR [http-nio-8] Feign timeout".to_string(),
+            ],
+        };
+
+        let (_, user_prompt) = build_search_filter_prompt("查找超时错误", &grounding);
+        assert!(user_prompt.contains("2026-12-05 10:00:00 ~ 2026-12-05 11:00:00"));
+        assert!(user_prompt.contains("SocketTimeoutException"));
+
+        let res = generate_search_filter_offline(
+            "查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新",
+            &grounding,
+        )
+        .unwrap();
+
+        assert!(res.offline_fallback);
+        assert_eq!(res.level, "ERROR");
+        assert_eq!(res.time_start, "10:30");
+        assert_eq!(res.time_end, "10:45");
+        assert!(!res.use_regex);
+        assert!(res.query.contains("timeout"));
+        assert!(res.query.contains("SocketTimeoutException"));
+        assert!(res.query.contains("Feign"));
+        assert!(res.query.contains("报销"));
+        assert!(res.exclude_query.contains("heartbeat"));
+        assert!(res.exclude_query.contains("心跳"));
+        assert!(res.exclude_query.contains("cache"));
+        assert!(res.exclude_query.contains("缓存刷新"));
+
+        // Ensure the generated filter executes directly against log_searcher without error
+        let sample_log = "\
+2026-12-05 10:31:00 ERROR [http-nio-1] heartbeat timeout\n\
+2026-12-05 10:35:12 ERROR [http-nio-2] 报销单提交 Feign 调用 SocketTimeoutException\n\
+2026-12-05 10:36:00 ERROR [http-nio-3] 缓存刷新 timeout\n\
+2026-12-05 10:50:00 ERROR [http-nio-4] 报销单提交 Feign 超时\n";
+        let opts = crate::log_searcher::SearchFilterOptions {
+            case_sensitive: res.case_sensitive,
+            use_regex: res.use_regex,
+            level: if res.level.is_empty() { None } else { Some(res.level.clone()) },
+            exclude_query: if res.exclude_query.is_empty() { None } else { Some(res.exclude_query.clone()) },
+            time_start: if res.time_start.is_empty() { None } else { Some(res.time_start.clone()) },
+            time_end: if res.time_end.is_empty() { None } else { Some(res.time_end.clone()) },
+            max_results: 100,
+        };
+        let search_res =
+            crate::log_searcher::search_raw_text(sample_log, &res.query, &opts).unwrap();
+        assert_eq!(search_res.matched_lines, 1);
+        assert_eq!(search_res.matches[0].line_number, 2);
     }
 }

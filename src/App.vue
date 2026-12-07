@@ -943,7 +943,7 @@ async function handleDeleteCase(caseId: string) {
             LogPilot
           </span>
           <span class="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
-            AI 日志报错诊断助手
+            AI 日志排查诊断助手
           </span>
         </div>
       </div>
@@ -1328,6 +1328,8 @@ async function handleDeleteCase(caseId: string) {
             :file-path="currentLogFilePath"
             :raw-text="currentRawLogText"
             :file-name="scanResult?.fileName ?? null"
+            :config="config"
+            :clusters="scanResult?.clusters ?? []"
             @diagnose-snippet="handleDiagnoseSearchSnippet"
             @analyze-trace="handleAnalyzeTrace"
             @toast="showToast"

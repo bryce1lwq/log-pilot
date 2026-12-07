@@ -336,3 +336,39 @@ pub struct TraceTimelineSummary {
     pub truncated: bool,
     pub timeline_preview: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchGroundingMeta {
+    pub first_timestamp: Option<String>,
+    pub last_timestamp: Option<String>,
+    #[serde(default)]
+    pub top_exceptions: Vec<String>,
+    #[serde(default)]
+    pub sample_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSearchFilterResult {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub exclude_query: String,
+    #[serde(default)]
+    pub time_start: String,
+    #[serde(default)]
+    pub time_end: String,
+    #[serde(default)]
+    pub use_regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub offline_fallback: bool,
+}

@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AiSearchFilterResult,
   AppConfig,
   ChatMessage,
   DemoWorkspaceInfo,
@@ -271,6 +272,22 @@ export async function startTraceAiAnalysis(
     summary,
     config,
     onEvent: channel,
+  });
+}
+
+export async function generateAiSearchFilter(params: {
+  filePath?: string | null;
+  rawText?: string | null;
+  naturalQuery: string;
+  topExceptions: string[];
+  config: AppConfig;
+}): Promise<AiSearchFilterResult> {
+  return invoke<AiSearchFilterResult>("generate_ai_search_filter", {
+    filePath: params.filePath ?? null,
+    rawText: params.rawText ?? null,
+    naturalQuery: params.naturalQuery,
+    topExceptions: params.topExceptions,
+    config: params.config,
   });
 }
 
