@@ -1327,7 +1327,9 @@ pub const SEARCH_FILTER_SYSTEM_PROMPT: &str = r#"你是 LogPilot 本地大日志
    - 多个排除词使用英文逗号 `,` 分隔（如 `"heartbeat,心跳,cache,缓存刷新"`）；无排除需求时设为 `""`。
 4. timeStart / timeEnd：
    - 仅支持 `"HH:MM"`、`"HH:MM:SS"` 或 `"YYYY-MM-DD HH:MM:SS"` 格式（如 `"10:30"`、`"10:45"`）；若用户未提及时间范围，设为 `""`。
-5. useRegex：布尔值，默认 `false`；若为 `true`，必须保证 `query` 是合法的 Rust `regex` 语法（不支持前后查找 lookaround）。
+5. useRegex：布尔值，默认 `false`；若为 `true`，必须保证 `query` 是合法的 Rust `regex` 语法（不支持前后查找 lookaround）：
+   - 匹配「以某前缀开头的单号/编码/标识」或「独立状态码/错误码」时，必须使用词边界 `\b`（例如 `\bBX2026\d{6,}\b`、`\b5\d{2}\b`），避免误命中更长字符串中间的子串（如 `KYYJFBX2026...`）；
+   - 不要用 `^` 约束行内业务字段的开头（`^` 只匹配整行日志最前面的时间戳）。
 6. caseSensitive：布尔值，默认 `false`，仅在用户明确要求区分大小写时设为 `true`。
 7. explanation：一句简明中文说明（15~60字），概括本次生成的检索条件，便于用户核对与微调。"#;
 

@@ -3,6 +3,7 @@ import {
   computed,
   nextTick,
   onBeforeUnmount,
+  onMounted,
   ref,
   watch,
 } from "vue";
@@ -109,11 +110,81 @@ const IGNORED_TRACE_VALUES = new Set([
   "-",
 ]);
 
-const AI_FILTER_EXAMPLES = [
-  "查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新",
-  "排查空指针或数据库异常的 ERROR 日志",
-  "查找 WARN 级别的慢请求或重试日志，排除缓存和心跳",
-] as const;
+interface AiFilterExampleItem {
+  id: string;
+  title: string;
+  prompt: string;
+  tag: string;
+  category: "combo" | "regex";
+}
+
+const AI_FILTER_EXAMPLES: AiFilterExampleItem[] = [
+  {
+    id: "combo-timeout-feign",
+    title: "时间窗 + 超时 / Feign + 排除噪音",
+    prompt:
+      "查找 10:30 到 10:45 之间报销单超时或 Feign 失败的错误日志，排除心跳和缓存刷新",
+    tag: "组合",
+    category: "combo",
+  },
+  {
+    id: "combo-npe-sql",
+    title: "空指针与数据库异常",
+    prompt: "排查空指针或数据库 SQL 异常的 ERROR 日志",
+    tag: "ERROR",
+    category: "combo",
+  },
+  {
+    id: "combo-warn-retry",
+    title: "慢请求与重试告警",
+    prompt: "查找 WARN 级别的慢请求或重试日志，排除缓存和健康检查",
+    tag: "WARN",
+    category: "combo",
+  },
+  {
+    id: "combo-pool-deadlock",
+    title: "连接池耗尽与数据库死锁",
+    prompt: "查找数据库连接池耗尽、死锁或锁等待超时的错误日志",
+    tag: "DB / 并发",
+    category: "combo",
+  },
+  {
+    id: "regex-slow-5xx",
+    title: "耗时阈值与 5xx 状态码",
+    prompt: "用正则查找耗时超过 3000ms 或返回 5xx 状态码的日志，排除心跳",
+    tag: "正则",
+    category: "regex",
+  },
+  {
+    id: "regex-bill-no",
+    title: "单据号 / 业务编码规则",
+    prompt: "用正则查找单号以 BX2026 开头、后接 6 位以上数字的日志",
+    tag: "正则",
+    category: "regex",
+  },
+  {
+    id: "regex-same-line-and",
+    title: "同行先后组合（AND 匹配）",
+    prompt:
+      "用正则查找同一行里先出现 Feign 再出现 timeout 或 504 的 ERROR 日志",
+    tag: "正则",
+    category: "regex",
+  },
+  {
+    id: "regex-json-biz-code",
+    title: "业务 JSON 非正常返回码",
+    prompt: "用正则查找日志中 JSON 返回 code 不等于 200 且不等于 0 的记录",
+    tag: "正则",
+    category: "regex",
+  },
+];
+
+const AI_COMBO_EXAMPLES = AI_FILTER_EXAMPLES.filter(
+  (item) => item.category === "combo"
+);
+const AI_REGEX_EXAMPLES = AI_FILTER_EXAMPLES.filter(
+  (item) => item.category === "regex"
+);
 
 const props = defineProps<{
   filePath: string | null;
@@ -182,8 +253,10 @@ const splitContainerRef = ref<HTMLElement | null>(null);
 const contextScrollRef = ref<HTMLElement | null>(null);
 const matchListRef = ref<HTMLElement | null>(null);
 const aiFilterInputRef = ref<HTMLInputElement | null>(null);
+const aiExampleMenuRef = ref<HTMLElement | null>(null);
 
 const aiFilterOpen = ref(false);
+const aiExampleMenuOpen = ref(false);
 const aiFilterPrompt = ref("");
 const aiFilterLoading = ref(false);
 const aiFilterError = ref<string | null>(null);
@@ -395,6 +468,7 @@ function resetFilters() {
 
 function toggleAiFilterPanel() {
   aiFilterOpen.value = !aiFilterOpen.value;
+  aiExampleMenuOpen.value = false;
   aiFilterError.value = null;
   if (aiFilterOpen.value) {
     nextTick(() => {
@@ -403,12 +477,41 @@ function toggleAiFilterPanel() {
   }
 }
 
-async function applyAiExample(example: string) {
+function toggleAiExampleMenu() {
+  aiExampleMenuOpen.value = !aiExampleMenuOpen.value;
+}
+
+watch(aiFilterOpen, (open) => {
+  if (!open) {
+    aiExampleMenuOpen.value = false;
+  }
+});
+
+function handleDocumentClick(e: MouseEvent) {
+  if (!aiExampleMenuOpen.value) return;
+  const menuEl = aiExampleMenuRef.value;
+  if (menuEl && !menuEl.contains(e.target as Node)) {
+    aiExampleMenuOpen.value = false;
+  }
+}
+
+function fillAiExample(example: string) {
   aiFilterPrompt.value = example;
+  aiExampleMenuOpen.value = false;
+  aiFilterError.value = null;
+  nextTick(() => {
+    aiFilterInputRef.value?.focus();
+  });
+}
+
+async function runAiExample(example: string) {
+  aiFilterPrompt.value = example;
+  aiExampleMenuOpen.value = false;
   await handleGenerateAiFilter();
 }
 
 async function handleGenerateAiFilter() {
+  aiExampleMenuOpen.value = false;
   const prompt = aiFilterPrompt.value.trim();
   if (!prompt) {
     aiFilterError.value = "请输入自然语言描述，例如：查找 10:30 到 10:45 之间超时的 ERROR 日志";
@@ -1116,7 +1219,12 @@ function stopDragSplit() {
   document.removeEventListener("mouseup", stopDragSplit);
 }
 
+onMounted(() => {
+  document.addEventListener("mousedown", handleDocumentClick);
+});
+
 onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", handleDocumentClick);
   stopDragSplit();
 });
 </script>
@@ -1310,6 +1418,142 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <div ref="aiExampleMenuRef" class="relative">
+            <button
+              type="button"
+              :disabled="aiFilterLoading || !hasLogSource"
+              class="flex items-center gap-1 rounded-lg border border-violet-300 dark:border-violet-500/40 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300 transition hover:bg-violet-100/70 dark:hover:bg-violet-500/20 disabled:opacity-50"
+              @click="toggleAiExampleMenu"
+            >
+              <span>示例模板</span>
+              <span
+                class="rounded bg-violet-100 dark:bg-violet-500/25 px-1 font-mono text-[10px]"
+              >
+                {{ AI_FILTER_EXAMPLES.length }}
+              </span>
+              <ChevronDown
+                class="h-3.5 w-3.5 transition-transform"
+                :class="aiExampleMenuOpen ? 'rotate-180' : ''"
+              />
+            </button>
+
+            <div
+              v-if="aiExampleMenuOpen"
+              class="absolute right-0 top-full z-40 mt-1.5 w-[460px] max-w-[85vw] overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl"
+            >
+              <div
+                class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3 py-2 text-[11px]"
+              >
+                <span class="font-medium text-slate-700 dark:text-slate-200">
+                  选择检索示例模板
+                </span>
+                <span class="text-[10px] text-slate-400 dark:text-slate-500">
+                  点击填入微调 · 点右侧按钮直接生成
+                </span>
+              </div>
+
+              <div class="max-h-80 overflow-y-auto p-1.5 space-y-2">
+                <!-- Group 1: Combo Filters -->
+                <div>
+                  <div
+                    class="px-2 py-1 text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400"
+                  >
+                    常用组合筛选（多词 | · 级别 · 时间 · 排除）
+                  </div>
+                  <div class="space-y-0.5">
+                    <div
+                      v-for="item in AI_COMBO_EXAMPLES"
+                      :key="item.id"
+                      class="group flex items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 transition hover:bg-violet-50 dark:hover:bg-violet-500/15"
+                    >
+                      <button
+                        type="button"
+                        class="min-w-0 flex-1 text-left"
+                        @click="fillAiExample(item.prompt)"
+                      >
+                        <div class="flex items-center gap-1.5">
+                          <span
+                            class="text-xs font-medium text-slate-800 dark:text-slate-100"
+                          >
+                            {{ item.title }}
+                          </span>
+                          <span
+                            class="rounded bg-sky-100 dark:bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                          >
+                            {{ item.tag }}
+                          </span>
+                        </div>
+                        <p
+                          class="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400"
+                        >
+                          {{ item.prompt }}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        title="填入并立即生成检索"
+                        class="mt-0.5 shrink-0 rounded-md border border-violet-200 dark:border-violet-500/35 bg-white dark:bg-slate-800 px-2 py-1 text-[10px] font-medium text-violet-700 dark:text-violet-300 opacity-85 transition hover:border-violet-500 hover:bg-violet-600 hover:text-white group-hover:opacity-100"
+                        @click.stop="runAiExample(item.prompt)"
+                      >
+                        生成
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="border-t border-slate-200 dark:border-slate-800" />
+
+                <!-- Group 2: Regex Filters -->
+                <div>
+                  <div
+                    class="px-2 py-1 text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400"
+                  >
+                    正则精准匹配（自动开启 .*）
+                  </div>
+                  <div class="space-y-0.5">
+                    <div
+                      v-for="item in AI_REGEX_EXAMPLES"
+                      :key="item.id"
+                      class="group flex items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 transition hover:bg-violet-50 dark:hover:bg-violet-500/15"
+                    >
+                      <button
+                        type="button"
+                        class="min-w-0 flex-1 text-left"
+                        @click="fillAiExample(item.prompt)"
+                      >
+                        <div class="flex items-center gap-1.5">
+                          <span
+                            class="text-xs font-medium text-slate-800 dark:text-slate-100"
+                          >
+                            {{ item.title }}
+                          </span>
+                          <span
+                            class="rounded bg-violet-100 dark:bg-violet-500/25 px-1.5 py-0.5 font-mono text-[10px] font-medium text-violet-700 dark:text-violet-300"
+                          >
+                            .* {{ item.tag }}
+                          </span>
+                        </div>
+                        <p
+                          class="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400"
+                        >
+                          {{ item.prompt }}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        title="填入并立即生成检索"
+                        class="mt-0.5 shrink-0 rounded-md border border-violet-200 dark:border-violet-500/35 bg-white dark:bg-slate-800 px-2 py-1 text-[10px] font-medium text-violet-700 dark:text-violet-300 opacity-85 transition hover:border-violet-500 hover:bg-violet-600 hover:text-white group-hover:opacity-100"
+                        @click.stop="runAiExample(item.prompt)"
+                      >
+                        生成
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <button
             type="button"
             :disabled="aiFilterLoading || !hasLogSource || !aiFilterPrompt.trim()"
@@ -1319,20 +1563,6 @@ onBeforeUnmount(() => {
             <Loader2 v-if="aiFilterLoading" class="h-3.5 w-3.5 animate-spin" />
             <Sparkles v-else class="h-3.5 w-3.5" />
             {{ aiFilterLoading ? "生成中..." : "生成并检索" }}
-          </button>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
-          <span class="text-slate-500 dark:text-slate-400">示例：</span>
-          <button
-            v-for="example in AI_FILTER_EXAMPLES"
-            :key="example"
-            type="button"
-            :disabled="aiFilterLoading || !hasLogSource"
-            class="max-w-full truncate rounded-full border border-violet-200 dark:border-violet-500/30 bg-white/80 dark:bg-slate-900/70 px-2.5 py-0.5 text-slate-600 dark:text-slate-300 transition hover:border-violet-400 hover:bg-violet-100/70 hover:text-violet-800 dark:hover:border-violet-400/60 dark:hover:bg-violet-500/20 dark:hover:text-violet-200 disabled:opacity-50"
-            @click="applyAiExample(example)"
-          >
-            {{ example }}
           </button>
         </div>
 
