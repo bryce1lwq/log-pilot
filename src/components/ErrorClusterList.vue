@@ -6,6 +6,8 @@ import {
   Clock,
   Zap,
   ArrowUpRight,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   Sparkles,
   Loader2,
 } from "lucide-vue-next";
@@ -25,19 +27,77 @@ const emit = defineEmits<{
 }>();
 
 const keyword = ref("");
+type SortField = "count" | "lastSeen";
+type SortOrder = "desc" | "asc";
 
+const sortField = ref<SortField>("count");
+const sortOrder = ref<SortOrder>("desc");
+
+const TIMESTAMP_PREFIX_RE = /^\d{4}-\d{2}-\d{2}/;
+
+/**
+ * 切换左侧异常聚类列表的排序字段或升降序：
+ * - 点击当前已激活字段：在降序（desc）与升序（asc）间切换；
+ * - 切换到另一字段：默认从降序（desc）开始。
+ */
+function toggleSort(field: SortField) {
+  if (sortField.value === field) {
+    sortOrder.value = sortOrder.value === "desc" ? "asc" : "desc";
+  } else {
+    sortField.value = field;
+    sortOrder.value = "desc";
+  }
+}
+
+/**
+ * 比较两条异常聚类的最近出现时间（lastSeen）：
+ * - 真实时间戳（YYYY-MM-DD 开头）优先排在占位文案（「实时粘贴」「未知时间」）之前；
+ * - 同为真实时间戳时按字符串字典序结合升降序方向（dir）比较。
+ */
+function compareLastSeen(a: string, b: string, dir: number): number {
+  const aValid = TIMESTAMP_PREFIX_RE.test(a);
+  const bValid = TIMESTAMP_PREFIX_RE.test(b);
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1;
+  }
+  if (a === b) return 0;
+  return (a < b ? -1 : 1) * dir;
+}
+
+/**
+ * 左侧异常列表最终渲染数据（关键字筛选 + 排序）：
+ * - 数据源 `scanResult.clusters` 由后端 `log_parser.rs::flush_event` 按指纹聚合而来，
+ *   其中 `exceptionType` 为完整根因异常类名，`count` 为该指纹在日志中的出现次数（如 ×5）；
+ * - 按「次数」排序时遵循 `count → lastSeen`，按「最近时间」排序时遵循 `lastSeen → count`。
+ */
 const filteredClusters = computed(() => {
   if (!props.scanResult) return [];
   const q = keyword.value.trim().toLowerCase();
-  if (!q) return props.scanResult.clusters;
-  return props.scanResult.clusters.filter(
-    (c) =>
-      c.exceptionType.toLowerCase().includes(q) ||
-      c.message.toLowerCase().includes(q) ||
-      c.fingerprint.toLowerCase().includes(q)
-  );
+  const list = q
+    ? props.scanResult.clusters.filter(
+        (c) =>
+          c.exceptionType.toLowerCase().includes(q) ||
+          c.message.toLowerCase().includes(q) ||
+          c.fingerprint.toLowerCase().includes(q)
+      )
+    : [...props.scanResult.clusters];
+
+  const dir = sortOrder.value === "desc" ? -1 : 1;
+  return list.sort((a, b) => {
+    if (sortField.value === "count") {
+      if (a.count !== b.count) return (a.count - b.count) * dir;
+      return compareLastSeen(a.lastSeen, b.lastSeen, dir);
+    }
+    const timeDiff = compareLastSeen(a.lastSeen, b.lastSeen, dir);
+    if (timeDiff !== 0) return timeDiff;
+    return (a.count - b.count) * dir;
+  });
 });
 
+/**
+ * 将后端返回的完整 Java 异常类名（如 `com.bosssoft...FeignInvokeException`）
+ * 截取最后一个 `.` 之后的短类名（如 `FeignInvokeException`），作为左侧卡片的红色标题显示。
+ */
 function shortException(full: string): string {
   const idx = full.lastIndexOf(".");
   return idx >= 0 ? full.slice(idx + 1) : full;
@@ -120,16 +180,81 @@ function formatSize(bytes: number): string {
       </div>
     </div>
 
-    <div v-if="scanResult" class="relative mb-2.5">
-      <Search
-        class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400 dark:text-slate-500"
-      />
-      <input
-        v-model="keyword"
-        type="text"
-        placeholder="筛选异常类型、类名或关键字..."
-        class="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-      />
+    <div v-if="scanResult" class="mb-2.5 space-y-2">
+      <div class="relative">
+        <Search
+          class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400 dark:text-slate-500"
+        />
+        <input
+          v-model="keyword"
+          type="text"
+          placeholder="筛选异常类型、类名或关键字..."
+          class="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+        />
+      </div>
+
+      <div class="flex items-center justify-between gap-1.5 text-[11px]">
+        <span class="text-slate-400 dark:text-slate-500">
+          排序 · {{ sortOrder === "desc" ? "降序" : "升序" }}
+        </span>
+        <div class="flex items-center gap-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition"
+            :class="
+              sortField === 'count'
+                ? 'border-sky-500/50 bg-sky-50 text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300'
+                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200'
+            "
+            :title="
+              sortField === 'count'
+                ? sortOrder === 'desc'
+                  ? '当前：次数降序 → 最近时间降序（点击切换升序）'
+                  : '当前：次数升序 → 最近时间升序（点击切换降序）'
+                : '按出现次数 → 最近时间排序'
+            "
+            @click="toggleSort('count')"
+          >
+            <span>次数</span>
+            <ArrowDownWideNarrow
+              v-if="sortField === 'count' && sortOrder === 'desc'"
+              class="h-3 w-3"
+            />
+            <ArrowUpNarrowWide
+              v-else-if="sortField === 'count' && sortOrder === 'asc'"
+              class="h-3 w-3"
+            />
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition"
+            :class="
+              sortField === 'lastSeen'
+                ? 'border-sky-500/50 bg-sky-50 text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300'
+                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200'
+            "
+            :title="
+              sortField === 'lastSeen'
+                ? sortOrder === 'desc'
+                  ? '当前：最近时间降序 → 次数降序（点击切换升序）'
+                  : '当前：最近时间升序 → 次数升序（点击切换降序）'
+                : '按最近出现时间 → 次数排序'
+            "
+            @click="toggleSort('lastSeen')"
+          >
+            <span>最近时间</span>
+            <ArrowDownWideNarrow
+              v-if="sortField === 'lastSeen' && sortOrder === 'desc'"
+              class="h-3 w-3"
+            />
+            <ArrowUpNarrowWide
+              v-else-if="sortField === 'lastSeen' && sortOrder === 'asc'"
+              class="h-3 w-3"
+            />
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="flex-1 space-y-2 overflow-y-auto pr-1">

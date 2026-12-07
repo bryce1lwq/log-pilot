@@ -252,6 +252,13 @@ fn bytes_to_cow_str(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
+/// 大日志文件流式解析与异常聚类总入口（前端左侧「异常列表」的数据来源）。
+///
+/// 整体处理流程：
+/// 1. 按 512 KB 字节块 + `memchr` SIMD 切行，将每行交给 `process_line_bytes` 切分成报错事件；
+/// 2. 每条报错事件结束时由 `flush_event` 提取「异常类型」、计算聚类指纹并累加出现次数 `count`；
+/// 3. 全部扫描完成后，按 `count`（出现次数）降序 → `last_seen`（最近出现时间）降序排列，
+///    并按 `max_clusters` 截断返回给前端展示。
 pub fn parse_log_file<F>(
     path: &Path,
     package_prefix: &str,
@@ -423,6 +430,15 @@ pub fn parse_raw_text(
     }
 }
 
+/// 逐行状态机：负责从原始日志流中切分出一条条完整的「报错事件」（`RawErrorEvent`）。
+///
+/// 切分与归属规则：
+/// 1. **命中带时间戳的日志头**（由 `parse_header_bytes` 识别标准格式或 `[时间] ... [E]` 方括号格式）：
+///    - 若之前有未结算的报错事件，先调用 `flush_event` 结算入桶；
+///    - 若当前行是 `ERROR`/`FATAL`/`[E]`/`[F]` 级别，或行内包含 `Exception`，则开启新的报错事件。
+/// 2. **非日志头行**（如 `\tat ...`、`Caused by:`、`Suppressed:`、`... 12 more` 或异常类名行）：
+///    - 若当前正处于报错事件中，将其作为延续堆栈行追加（单条事件最多收 120 行），否则先结算旧事件；
+///    - 若当前无活跃事件但直接命中异常类名或堆栈帧（如手动粘贴无时间戳堆栈），也开启新事件（时间标为 `"实时粘贴"`）。
 fn process_line_bytes(
     line_number: usize,
     line: &[u8],
@@ -515,6 +531,23 @@ fn extract_trace_id(line: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// 核心统计函数：结算单条报错事件，提取「异常类型」并按聚类指纹累加「出现次数（如 ×5）」。
+///
+/// 1. **提取异常类型 (`exception_type`) 与业务堆栈帧**：
+///    - 扫描事件内所有行，用 `EXCEPTION_HEADER_RE` 匹配以 `Exception` / `Error` / `Throwable` 结尾的类名；
+///    - 遇到 `Caused by:` 时会覆盖外层包装异常，最终优先保留**最深层的根因异常**及其堆栈帧；
+///    - 用 `STACK_FRAME_RE` 解析 `at 类.方法(文件:行号)`，并按用户配置的 `package_prefix` 标记业务帧 `is_business`；
+///    - 若既无异常类名也无堆栈帧，但是 `ERROR`/`FATAL`/`[E]` 单行报错，则兜底归类为 `"ApplicationErrorLog"`。
+///
+/// 2. **生成聚类指纹 (`fingerprint`) —— 决定哪些报错算作“同一类”并合并计数**：
+///    - 锚点优先级：最后一个 `Caused by:` 中的首个业务帧 → 全部堆栈中的首个业务帧 → 首个框架帧；
+///    - **有堆栈锚点时**：指纹为 `短异常名@类名.方法名:行号`（同异常在不同类/行号会拆成不同卡片）；
+///    - **无堆栈锚点时**：指纹为 `短异常名@标准化消息前64字符`（通过 `normalize_message` 生成）。
+///
+/// 3. **合并统计出现次数 (`count`)**：
+///    - 以 `fingerprint` 作为 `clusters_map` 的 Key：
+///      - 已存在同指纹聚类：`cluster.count += 1`，更新 `last_seen`（最近出现时间）、补充 `occurrence_lines` 和 `sample_trace_id`；
+///      - 首次出现：创建新的 `ErrorCluster`（`count = 1`）。
 fn flush_event(
     event: &RawErrorEvent,
     package_prefix: &str,
@@ -674,6 +707,8 @@ fn flush_event(
         });
 }
 
+/// 无堆栈报错时的消息标准化辅助函数：
+/// 截取前 64 个字符并压缩连续空白，用于拼接兜底聚类指纹（`短异常名@消息摘要`）。
 fn normalize_message(msg: &str) -> String {
     let trimmed: String = msg.chars().take(64).collect();
     trimmed
