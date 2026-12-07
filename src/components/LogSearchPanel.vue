@@ -696,6 +696,61 @@ async function handleSearch() {
   }
 }
 
+/** 下半部分日志行：整行底色 + 文字色 */
+function lineRowClass(line: { lineNumber: number; isTarget: boolean }): string {
+  if (isLineInSelectedRange(line.lineNumber))
+    return "bg-sky-500/15 text-slate-950 dark:bg-sky-500/20 dark:text-white";
+  if (line.isTarget)
+    return "bg-rose-500/15 text-slate-950 dark:bg-rose-500/20 dark:text-white";
+  if (bookmarkSet.value.has(line.lineNumber))
+    return "bg-amber-500/10 text-slate-950 dark:bg-amber-500/15 dark:text-slate-100";
+  if (inspectedLineNumber.value === line.lineNumber)
+    return "bg-slate-200/50 text-slate-950 dark:bg-slate-800/70 dark:text-slate-100";
+  return "text-slate-700 dark:text-slate-300 hover:bg-slate-200/40 dark:hover:bg-slate-900/70";
+}
+
+/** 下半部分固定列（书签 + 行号）：左侧状态色条 + 叠加底色（外层有不透明底，避免滚动文字透出） */
+function lineGutterClass(line: { lineNumber: number; isTarget: boolean }): string {
+  if (isLineInSelectedRange(line.lineNumber))
+    return "border-sky-500 bg-sky-500/15 dark:bg-sky-500/20";
+  if (line.isTarget)
+    return "border-rose-500 bg-rose-500/15 dark:bg-rose-500/20";
+  if (bookmarkSet.value.has(line.lineNumber))
+    return "border-amber-500 bg-amber-500/10 dark:bg-amber-500/15";
+  if (inspectedLineNumber.value === line.lineNumber)
+    return "border-slate-400 bg-slate-200/50 dark:border-slate-500 dark:bg-slate-800/70";
+  return "border-transparent group-hover:bg-slate-200/40 dark:group-hover:bg-slate-900/70";
+}
+
+/** 下半部分固定列宽度：border 2 + pl 8 + 书签 16 + mr 4 + 行号 56 + mr 12 */
+const CONTEXT_STICKY_WIDTH = 98;
+
+/** 行号列（sticky）占用的宽度，需与模板中 w-[100px] 保持一致 */
+const MATCH_STICKY_WIDTH = 100;
+
+/** 横向滚动匹配列表，使选中行的第一个高亮关键字进入可视区（已可见则不动） */
+function revealFirstKeyword(
+  list: HTMLElement,
+  row: HTMLElement,
+  stickyWidth: number = MATCH_STICKY_WIDTH
+) {
+  const mark = row.querySelector<HTMLElement>("mark");
+  if (!mark) return;
+  const listRect = list.getBoundingClientRect();
+  const markRect = mark.getBoundingClientRect();
+  const markLeft = markRect.left - listRect.left + list.scrollLeft;
+  const markRight = markLeft + markRect.width;
+  const viewLeft = list.scrollLeft + stickyWidth;
+  const viewRight = list.scrollLeft + list.clientWidth;
+  if (markLeft >= viewLeft && markRight <= viewRight) return;
+  // 关键字放在可视区靠左约 1/5 处，保留前文上下文
+  const visibleWidth = list.clientWidth - stickyWidth;
+  list.scrollLeft = Math.max(
+    0,
+    markLeft - stickyWidth - visibleWidth * 0.2
+  );
+}
+
 async function selectMatch(idx: number) {
   if (!searchResult.value) return;
   if (idx < 0 || idx >= searchResult.value.matches.length) return;
@@ -712,10 +767,42 @@ async function selectMatch(idx: number) {
     const list = matchListRef.value;
     const row = list?.querySelector<HTMLElement>(`[data-match-idx="${idx}"]`);
     row?.scrollIntoView({ block: "nearest" });
+    if (list && row) revealFirstKeyword(list, row);
   });
 
   await loadContext(targetLine, true);
 }
+
+/**
+ * 下半部分定位到目标行的关键字：
+ * - 换行模式：长行会被撑高，改为把第一个高亮词垂直居中（无高亮词则居中整行）；
+ * - 不换行：整行垂直居中后，再横向滚到关键字。
+ */
+function revealContextTarget(
+  container: HTMLElement | null,
+  targetEl: HTMLElement
+) {
+  if (wordWrap.value) {
+    if (container) container.scrollLeft = 0;
+    const mark = targetEl.querySelector<HTMLElement>("mark");
+    (mark ?? targetEl).scrollIntoView({ block: "center" });
+    return;
+  }
+  targetEl.scrollIntoView({ block: "center" });
+  if (container) {
+    revealFirstKeyword(container, targetEl, CONTEXT_STICKY_WIDTH);
+  }
+}
+
+// 切换「换行」后布局重排，重新定位到目标行关键字
+watch(wordWrap, async () => {
+  await nextTick();
+  const container = contextScrollRef.value;
+  const targetEl = container?.querySelector<HTMLElement>(
+    "[data-target-line='true']"
+  );
+  if (container && targetEl) revealContextTarget(container, targetEl);
+});
 
 async function loadContext(targetLine: number, scrollToTarget: boolean) {
   contextLoading.value = true;
@@ -742,7 +829,7 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
         "[data-target-line='true']"
       );
       if (targetEl) {
-        targetEl.scrollIntoView({ block: "center" });
+        revealContextTarget(container, targetEl);
       }
     }
   } catch (err) {
@@ -1357,7 +1444,7 @@ onBeforeUnmount(() => {
               :key="item.lineNumber"
               :data-match-idx="idx"
               role="button"
-              class="flex cursor-pointer items-baseline gap-2 px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
+              class="group/row flex cursor-pointer items-baseline px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
               :class="
                 idx === selectedMatchIdx
                   ? 'bg-sky-100/90 text-slate-950 dark:bg-sky-500/20 dark:text-slate-100'
@@ -1366,11 +1453,11 @@ onBeforeUnmount(() => {
               @click="selectMatch(idx)"
             >
               <span
-                class="w-20 shrink-0 select-none text-right font-semibold"
+                class="sticky left-0 z-10 -ml-3 w-[100px] shrink-0 select-none pl-3 pr-2 text-right font-semibold transition-colors"
                 :class="
                   idx === selectedMatchIdx
-                    ? 'text-sky-700 dark:text-sky-300'
-                    : 'text-slate-400 dark:text-slate-500'
+                    ? 'bg-sky-100 text-sky-700 dark:bg-[#07263f] dark:text-sky-300'
+                    : 'bg-white text-slate-400 group-hover/row:bg-slate-100 dark:bg-slate-950 dark:text-slate-500 dark:group-hover/row:bg-slate-900'
                 "
               >
                 Line {{ item.lineNumber }}:
@@ -1685,61 +1772,63 @@ onBeforeUnmount(() => {
               v-for="line in contextResult.lines"
               :key="line.lineNumber"
               :data-target-line="line.isTarget ? 'true' : undefined"
-              class="group flex items-start px-2 py-0.5 cursor-pointer"
+              class="group flex items-stretch pr-2 cursor-pointer"
               :class="[
                 wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre',
-                isLineInSelectedRange(line.lineNumber)
-                  ? 'border-l-2 border-sky-500 bg-sky-500/15 text-slate-950 dark:bg-sky-500/20 dark:text-white'
-                  : line.isTarget
-                    ? 'border-l-2 border-rose-500 bg-rose-500/15 text-slate-950 dark:bg-rose-500/20 dark:text-white'
-                    : bookmarkSet.has(line.lineNumber)
-                      ? 'border-l-2 border-amber-500 bg-amber-500/10 text-slate-950 dark:bg-amber-500/15 dark:text-slate-100'
-                      : inspectedLineNumber === line.lineNumber
-                        ? 'border-l-2 border-slate-400 bg-slate-200/50 text-slate-950 dark:border-slate-500 dark:bg-slate-800/70 dark:text-slate-100'
-                        : 'border-l-2 border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-200/40 dark:hover:bg-slate-900/70',
+                lineRowClass(line),
               ]"
               @click="handleLineClick(line.lineNumber, $event)"
             >
-              <!-- Bookmark Toggle Gutter -->
-              <button
-                type="button"
-                :title="
-                  bookmarkSet.has(line.lineNumber)
-                    ? '取消书签标记'
-                    : '添加书签标记（方便多行对比跳转）'
-                "
-                class="mr-1 mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded transition"
-                :class="
-                  bookmarkSet.has(line.lineNumber)
-                    ? 'text-amber-500 dark:text-amber-400 opacity-100'
-                    : 'text-slate-400 opacity-0 group-hover:opacity-100 hover:text-amber-500'
-                "
-                @click.stop="toggleBookmark(line.lineNumber)"
+              <!-- Sticky Gutter: Bookmark + Line Number (横向滚动时固定在左侧) -->
+              <div
+                class="sticky left-0 z-10 shrink-0 bg-white dark:bg-slate-950"
               >
-                <Bookmark
-                  class="h-3 w-3"
-                  :class="bookmarkSet.has(line.lineNumber) ? 'fill-current' : ''"
-                />
-              </button>
+                <div
+                  class="flex h-full items-start border-l-2 py-0.5 pl-2"
+                  :class="lineGutterClass(line)"
+                >
+                  <!-- Bookmark Toggle Gutter -->
+                  <button
+                    type="button"
+                    :title="
+                      bookmarkSet.has(line.lineNumber)
+                        ? '取消书签标记'
+                        : '添加书签标记（方便多行对比跳转）'
+                    "
+                    class="mr-1 mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded transition"
+                    :class="
+                      bookmarkSet.has(line.lineNumber)
+                        ? 'text-amber-500 dark:text-amber-400 opacity-100'
+                        : 'text-slate-400 opacity-0 group-hover:opacity-100 hover:text-amber-500'
+                    "
+                    @click.stop="toggleBookmark(line.lineNumber)"
+                  >
+                    <Bookmark
+                      class="h-3 w-3"
+                      :class="bookmarkSet.has(line.lineNumber) ? 'fill-current' : ''"
+                    />
+                  </button>
 
-              <!-- Line Number Gutter -->
-              <span
-                class="mr-3 w-14 shrink-0 select-none border-r border-slate-200 dark:border-slate-800 pr-2.5 text-right"
-                :class="
-                  isLineInSelectedRange(line.lineNumber)
-                    ? 'font-bold text-sky-600 dark:text-sky-400'
-                    : line.isTarget
-                      ? 'font-bold text-rose-600 dark:text-rose-400'
-                      : bookmarkSet.has(line.lineNumber)
-                        ? 'font-semibold text-amber-600 dark:text-amber-400'
-                        : 'text-slate-400 dark:text-slate-600'
-                "
-              >
-                {{ line.lineNumber }}
-              </span>
+                  <!-- Line Number Gutter -->
+                  <span
+                    class="mr-3 w-14 shrink-0 select-none border-r border-slate-200 dark:border-slate-800 pr-2.5 text-right"
+                    :class="
+                      isLineInSelectedRange(line.lineNumber)
+                        ? 'font-bold text-sky-600 dark:text-sky-400'
+                        : line.isTarget
+                          ? 'font-bold text-rose-600 dark:text-rose-400'
+                          : bookmarkSet.has(line.lineNumber)
+                            ? 'font-semibold text-amber-600 dark:text-amber-400'
+                            : 'text-slate-400 dark:text-slate-600'
+                    "
+                  >
+                    {{ line.lineNumber }}
+                  </span>
+                </div>
+              </div>
 
               <!-- Line Content -->
-              <span class="min-w-0 flex-1 select-text">
+              <span class="min-w-0 flex-1 select-text py-0.5">
                 <template
                   v-for="(seg, sIdx) in buildSegments(line.content, line.ranges)"
                   :key="sIdx"
