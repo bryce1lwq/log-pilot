@@ -1316,8 +1316,11 @@ pub const SEARCH_FILTER_SYSTEM_PROMPT: &str = r#"你是 LogPilot 本地大日志
 
 字段与引擎规则：
 1. query：
-   - 引擎在普通模式下（useRegex=false）原生支持用竖线 `|` 分隔多个关键词做 OR 匹配且分色高亮（SIMD Aho-Corasick 极速检索）。
-   - 除非确实需要正则语法（如数字区间、模糊模式 `cost=[5-9]\d{3}`），否则一律保持 `"useRegex": false`，直接用 `|` 拼接 2~6 个高价值关键词。
+   - 引擎在普通模式下（useRegex=false）原生支持：
+     - `|` 分隔多个关键词做 OR（或）匹配；
+     - `&` 分隔多个关键词做同一行 AND（同时包含，不限先后顺序）匹配，且 `&` 优先级高于 `|`（例如 `traceId & 经济事项` 或 `Feign & timeout | Feign & 504`）；
+     - 所有关键词自动独立分色高亮（SIMD Aho-Corasick 极速检索）。
+   - 除非确实需要正则语法（如数字区间、前后顺序约束、固定前缀编码 `\bBX2026\d{6,}\b`），否则一律保持 `"useRegex": false`；尤其是「同一行同时包含 A 和 B（不要求顺序）」优先直接用 `A & B` 而非 `.*` 正则。
    - 请结合上下文中提供的「高频异常词表」与日志样例，将中文故障描述适当做中英文同义扩写（例如“超时”扩写为 `timeout|SocketTimeoutException`，“空指针”扩写为 `NullPointerException`，“报销单”提取核心词 `报销`），避免输出冗长自然语言句子。
    - 若用户仅要求按日志级别或时间范围过滤，query 设为空字符串 `""`。
 2. level：

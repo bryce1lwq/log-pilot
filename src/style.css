@@ -47,6 +47,13 @@
   background-color: rgba(100, 116, 139, 0.7);
   border-width: 1px;
 }
+/* 紧凑型横向滚动条：用于工具栏内的小行（如搜索历史），避免撑高布局挤压下方内容 */
+.scrollbar-slim::-webkit-scrollbar {
+  height: 8px;
+}
+.scrollbar-slim::-webkit-scrollbar-thumb {
+  border-width: 2px;
+}
 .dark ::-webkit-scrollbar-thumb {
   background-color: rgba(148, 163, 184, 0.3);
 }

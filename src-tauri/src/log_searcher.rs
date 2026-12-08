@@ -425,16 +425,58 @@ fn split_top_level_alternation(pattern: &str) -> Vec<String> {
 }
 
 enum MatcherEngine {
-    AhoCorasick(AhoCorasick),
+    AhoCorasick {
+        ac: AhoCorasick,
+        or_clauses: Vec<Vec<usize>>,
+        clause_masks: Option<Vec<u64>>,
+    },
     Regex {
         regex: Regex,
         group_indices: Vec<usize>,
+        and_term_regexes: Vec<Regex>,
+        or_clauses: Vec<Vec<usize>>,
     },
 }
 
 struct MultiTermMatcher {
     engine: MatcherEngine,
     terms: Vec<String>,
+}
+
+/// Parses normal-mode query into deduplicated `terms` and DNF `or_clauses`.
+/// Supports `|` (OR) and `&` / `&&` (same-line AND, tighter precedence than `|`). 916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695 & 经济事项 | Feign & timeout  等价于 (TraceId AND 经济事项) OR (Feign AND timeout)
+fn parse_normal_query_dnf(query: &str) -> (Vec<String>, Vec<Vec<usize>>) {
+    let mut terms: Vec<String> = Vec::new();
+    let mut or_clauses: Vec<Vec<usize>> = Vec::new();
+
+    for raw_branch in query.split('|') {
+        let mut clause: Vec<usize> = Vec::new();
+        for raw_part in raw_branch.split('&') {
+            let trimmed = raw_part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let idx = if let Some(pos) = terms.iter().position(|t| t == trimmed) {
+                pos
+            } else {
+                terms.push(trimmed.to_string());
+                terms.len() - 1
+            };
+            if !clause.contains(&idx) {
+                clause.push(idx);
+            }
+        }
+        if !clause.is_empty() {
+            or_clauses.push(clause);
+        }
+    }
+
+    if terms.is_empty() {
+        terms.push(query.to_string());
+        or_clauses.push(vec![0]);
+    }
+
+    (terms, or_clauses)
 }
 
 impl MultiTermMatcher {
@@ -444,23 +486,41 @@ impl MultiTermMatcher {
         }
 
         if !use_regex {
-            let mut terms: Vec<String> = query
-                .split('|')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if terms.is_empty() {
-                terms.push(query.to_string());
-            }
+            let (terms, or_clauses) = parse_normal_query_dnf(query);
+            let has_and = or_clauses.iter().any(|c| c.len() > 1);
 
             if case_sensitive || is_ascii_case_fold_exact(&terms) {
+                let match_kind = if has_and {
+                    MatchKind::Standard
+                } else {
+                    MatchKind::LeftmostFirst
+                };
                 let ac = AhoCorasickBuilder::new()
                     .ascii_case_insensitive(!case_sensitive)
-                    .match_kind(MatchKind::LeftmostFirst)
+                    .match_kind(match_kind)
                     .build(&terms)
                     .map_err(|e| format!("构造搜索匹配器失败: {e}"))?;
+                let (effective_clauses, clause_masks) = if has_and {
+                    let masks = if terms.len() <= 64 {
+                        Some(
+                            or_clauses
+                                .iter()
+                                .map(|c| c.iter().fold(0u64, |acc, &idx| acc | (1u64 << idx)))
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    (or_clauses, masks)
+                } else {
+                    (Vec::new(), None)
+                };
                 return Ok(Self {
-                    engine: MatcherEngine::AhoCorasick(ac),
+                    engine: MatcherEngine::AhoCorasick {
+                        ac,
+                        or_clauses: effective_clauses,
+                        clause_masks,
+                    },
                     terms,
                 });
             }
@@ -476,10 +536,25 @@ impl MultiTermMatcher {
                 .build()
                 .map_err(|e| format!("构造搜索匹配器失败: {e}"))?;
             let group_indices = (1..=terms.len()).collect();
+            let (and_term_regexes, effective_clauses) = if has_and {
+                let mut per_term = Vec::with_capacity(terms.len());
+                for t in &terms {
+                    let r = RegexBuilder::new(&regex::escape(t))
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|e| format!("构造搜索匹配器失败: {e}"))?;
+                    per_term.push(r);
+                }
+                (per_term, or_clauses)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             return Ok(Self {
                 engine: MatcherEngine::Regex {
                     regex,
                     group_indices,
+                    and_term_regexes,
+                    or_clauses: effective_clauses,
                 },
                 terms,
             });
@@ -515,6 +590,8 @@ impl MultiTermMatcher {
                         engine: MatcherEngine::Regex {
                             regex,
                             group_indices,
+                            and_term_regexes: Vec::new(),
+                            or_clauses: Vec::new(),
                         },
                         terms: branches,
                     });
@@ -531,6 +608,8 @@ impl MultiTermMatcher {
             engine: MatcherEngine::Regex {
                 regex,
                 group_indices: Vec::new(),
+                and_term_regexes: Vec::new(),
+                or_clauses: Vec::new(),
             },
             terms: vec![query.to_string()],
         })
@@ -539,9 +618,63 @@ impl MultiTermMatcher {
     #[inline]
     fn count_hits_bytes(&self, line: &[u8]) -> usize {
         match &self.engine {
-            MatcherEngine::AhoCorasick(ac) => ac.find_iter(line).count(),
-            MatcherEngine::Regex { regex, .. } => {
+            MatcherEngine::AhoCorasick {
+                ac,
+                or_clauses,
+                clause_masks,
+            } => {
+                if or_clauses.is_empty() {
+                    return ac.find_iter(line).count();
+                }
+
+                if let Some(masks) = clause_masks {
+                    let mut seen_mask = 0u64;
+                    let mut satisfied = false;
+                    for m in ac.find_overlapping_iter(line) {
+                        seen_mask |= 1u64 << m.pattern().as_usize();
+                        if masks.iter().any(|&cm| (seen_mask & cm) == cm) {
+                            satisfied = true;
+                            break;
+                        }
+                    }
+                    if !satisfied {
+                        return 0;
+                    }
+                    return ac.find_iter(line).count().max(1);
+                }
+
+                let mut seen = vec![false; self.terms.len()];
+                let mut found_any = false;
+                for m in ac.find_overlapping_iter(line) {
+                    found_any = true;
+                    seen[m.pattern().as_usize()] = true;
+                }
+                if !found_any {
+                    return 0;
+                }
+                if !or_clauses
+                    .iter()
+                    .any(|clause| clause.iter().all(|&idx| seen[idx]))
+                {
+                    return 0;
+                }
+                ac.find_iter(line).count().max(1)
+            }
+            MatcherEngine::Regex {
+                regex,
+                and_term_regexes,
+                or_clauses,
+                ..
+            } => {
                 let text = bytes_to_cow_str(line);
+                if !or_clauses.is_empty() {
+                    let satisfied = or_clauses
+                        .iter()
+                        .any(|clause| clause.iter().all(|&idx| and_term_regexes[idx].is_match(&text)));
+                    if !satisfied {
+                        return 0;
+                    }
+                }
                 regex
                     .find_iter(&text)
                     .filter(|m| m.start() < m.end())
@@ -556,7 +689,7 @@ impl MultiTermMatcher {
         let mut utf16_pos = 0usize;
 
         match &self.engine {
-            MatcherEngine::AhoCorasick(ac) => {
+            MatcherEngine::AhoCorasick { ac, .. } => {
                 let bytes = line.as_bytes();
                 for m in ac.find_iter(bytes) {
                     if m.start() == m.end() {
@@ -582,6 +715,7 @@ impl MultiTermMatcher {
             MatcherEngine::Regex {
                 regex,
                 group_indices,
+                ..
             } => {
                 if group_indices.len() <= 1 {
                     for m in regex.find_iter(line) {
@@ -2121,5 +2255,69 @@ java.lang.NullPointerException: budgetLimit is null\r\n\
         assert!(!file_meta.sample_headers.is_empty());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn supports_same_line_and_search_with_or_precedence_and_distinct_colors() {
+        let log = "\
+2026-12-08 15:50:01 INFO [TID: 916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695] 开始处理请求\n\
+2026-12-08 15:50:02 ERROR [TID: other-trace] 查询不到经济事项 [5956]\n\
+2026-12-08 15:50:03 ERROR [TID: 916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695] 查询不到经济事项 [5956]\n\
+2026-12-08 15:50:04 ERROR 经济事项校验失败 trace=916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695\n\
+2026-12-08 15:50:05 WARN Feign timeout fallback\n";
+
+        // 1. `&` and `&&` both match regardless of term order on the same line
+        // 916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695 & 经济事项 | Feign & timeout   等价于 (TraceId AND 经济事项) OR (Feign AND timeout)
+        for q in [
+            "916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695 & 经济事项",
+            "916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695 && 经济事项",
+        ] {
+            let res = search_raw_text(log, q, &SearchFilterOptions::default()).unwrap();
+            assert_eq!(res.matched_lines, 2);
+            assert_eq!(res.matches[0].line_number, 3);
+            assert_eq!(res.matches[1].line_number, 4);
+            assert_eq!(
+                res.terms,
+                vec![
+                    "916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695",
+                    "经济事项"
+                ]
+            );
+            // Independent multi-color highlight spans on both lines (not highlighting everything in between)
+            assert_eq!(res.matches[0].ranges.len(), 2);
+            assert_eq!(res.matches[0].ranges[0].color_index, 0);
+            assert_eq!(res.matches[0].ranges[1].color_index, 1);
+            assert_eq!(res.matches[1].ranges.len(), 2);
+            assert_eq!(res.matches[1].ranges[0].color_index, 1);
+            assert_eq!(res.matches[1].ranges[1].color_index, 0);
+        }
+
+        // 2. Mixed precedence: `(A & B) | C`
+        let mixed = search_raw_text(
+            log,
+            "916a5d6ffdbe4240baf05cde50e1b9f6.181.17967132307780695 & 经济事项 | Feign",
+            &SearchFilterOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(mixed.matched_lines, 3);
+        let nums: Vec<usize> = mixed.matches.iter().map(|m| m.line_number).collect();
+        assert_eq!(nums, vec![3, 4, 5]);
+
+        // 3. Overlapping substrings in AND query (e.g. `foo & foobar`)
+        let overlap_log = "only foo here\nnow foobar appears\n";
+        let overlap =
+            search_raw_text(overlap_log, "foo & foobar", &SearchFilterOptions::default()).unwrap();
+        assert_eq!(overlap.matched_lines, 1);
+        assert_eq!(overlap.matches[0].line_number, 2);
+
+        // 4. Regex mode keeps `&` literal
+        let regex_log = "url=a=1&b=2\na=1 only b=2\n";
+        let regex_opts = SearchFilterOptions {
+            use_regex: true,
+            ..Default::default()
+        };
+        let regex_res = search_raw_text(regex_log, "a=1&b=2", &regex_opts).unwrap();
+        assert_eq!(regex_res.matched_lines, 1);
+        assert_eq!(regex_res.matches[0].line_number, 1);
     }
 }

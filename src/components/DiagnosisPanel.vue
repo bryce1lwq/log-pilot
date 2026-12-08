@@ -615,12 +615,15 @@ watch(
             class="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
           >
             <div
-              class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-2 text-xs"
+              class="flex flex-col gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-2 text-xs"
             >
-              <span class="font-mono font-semibold text-sky-700 dark:text-sky-300">
+              <span class="font-mono font-semibold text-sky-700 dark:text-sky-300 break-all">
                 {{ snippet.className }} (Line {{ snippet.targetLine }})
               </span>
-              <span class="truncate text-[11px] text-slate-500 dark:text-slate-400 max-w-md">
+              <span
+                class="select-text break-all font-mono text-[11px] leading-snug text-slate-500 dark:text-slate-400"
+                :title="snippet.filePath"
+              >
                 {{ snippet.filePath }}
               </span>
             </div>

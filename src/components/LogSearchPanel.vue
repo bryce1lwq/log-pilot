@@ -84,6 +84,9 @@ interface ClusterFocusState {
 
 const HISTORY_STORAGE_KEY = "logpilot-search-history-v1";
 const MAX_HISTORY_ITEMS = 10;
+const BROWSE_PAGE_SIZE = 200;
+// 自动装载 条数
+const BROWSE_AUTO_LOAD_LIMIT = 1000;
 
 const HIGHLIGHT_CLASSES = [
   "bg-amber-300/90 text-slate-950 dark:bg-amber-400/85 dark:text-slate-950",
@@ -242,8 +245,10 @@ const contextLoading = ref(false);
 const contextError = ref<string | null>(null);
 const contextResult = ref<LogContextResult | null>(null);
 const currentContextTarget = ref<number | null>(null);
+const browseMode = ref(false);
 const beforeLines = ref(30);
 const afterLines = ref(50);
+let contextRequestSeq = 0;
 
 const copiedContext = ref(false);
 const splitPercent = ref(38);
@@ -461,8 +466,11 @@ function resetFilters() {
   timeStart.value = "";
   timeEnd.value = "";
   aiFilterResult.value = null;
-  if (query.value.trim() && hasLogSource.value) {
-    handleSearch();
+  if (!hasLogSource.value) return;
+  if (query.value.trim()) {
+    void handleSearch();
+  } else {
+    void loadFullLogFromStart();
   }
 }
 
@@ -555,8 +563,11 @@ async function handleGenerateAiFilter() {
 
 function handleSelectLevel(lvl: string) {
   levelFilter.value = lvl;
-  if (hasLogSource.value && (query.value.trim() || hasActiveFilters.value)) {
-    handleSearch();
+  if (!hasLogSource.value) return;
+  if (query.value.trim() || hasActiveFilters.value) {
+    void handleSearch();
+  } else {
+    void loadFullLogFromStart();
   }
 }
 
@@ -587,15 +598,53 @@ function clearClusterFocus() {
   clearRangeSelection();
   contextResult.value = null;
   contextError.value = null;
+  if (hasLogSource.value && !query.value.trim() && !hasActiveFilters.value) {
+    void loadFullLogFromStart();
+  }
 }
 
-/** 清空当前搜索结果（保留关键字与筛选条件，便于调整后重新检索） */
+/** 清空当前搜索结果并回到从第 1 行浏览全文（保留关键字与筛选条件，便于调整后重新检索） */
 function clearSearchResults() {
-  clearClusterFocus();
+  activeClusterFocus.value = null;
+  searchResult.value = null;
+  searchError.value = null;
+  selectedMatchIdx.value = -1;
+  inspectedLineNumber.value = null;
+  currentContextTarget.value = null;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
   aiFilterResult.value = null;
   aiFilterError.value = null;
   bookmarkedLines.value = [];
   activeBookmarkCursor.value = -1;
+  contextError.value = null;
+  if (hasLogSource.value) {
+    void loadFullLogFromStart();
+  } else {
+    browseMode.value = false;
+    contextResult.value = null;
+  }
+}
+
+async function loadFullLogFromStart() {
+  if (!hasLogSource.value) return;
+  browseMode.value = true;
+  activeClusterFocus.value = null;
+  searchResult.value = null;
+  searchError.value = null;
+  selectedMatchIdx.value = -1;
+  currentContextTarget.value = 1;
+  inspectedLineNumber.value = null;
+  selectedSelectionText.value = "";
+  clearRangeSelection();
+  beforeLines.value = 0;
+  afterLines.value = BROWSE_PAGE_SIZE - 1;
+  await loadContext(1, false);
+  await nextTick();
+  if (browseMode.value && contextScrollRef.value) {
+    contextScrollRef.value.scrollTop = 0;
+    contextScrollRef.value.scrollLeft = 0;
+  }
 }
 
 async function inspectCluster(cluster: ErrorCluster) {
@@ -647,6 +696,7 @@ async function inspectCluster(cluster: ErrorCluster) {
     occurrenceLines,
     highlightQuery,
   };
+  browseMode.value = false;
 
   searching.value = true;
   try {
@@ -785,6 +835,7 @@ async function handleGoToLine() {
 }
 
 async function jumpToLineNumber(targetLine: number) {
+  browseMode.value = false;
   currentContextTarget.value = targetLine;
   inspectedLineNumber.value = targetLine;
   clearRangeSelection();
@@ -796,6 +847,7 @@ async function jumpToLineNumber(targetLine: number) {
 watch(
   () => [props.filePath, props.rawText],
   () => {
+    contextRequestSeq += 1;
     activeClusterFocus.value = null;
     searchResult.value = null;
     searchError.value = null;
@@ -809,7 +861,12 @@ watch(
     aiFilterError.value = null;
     contextResult.value = null;
     contextError.value = null;
-  }
+    browseMode.value = false;
+    if (hasLogSource.value) {
+      void loadFullLogFromStart();
+    }
+  },
+  { immediate: true }
 );
 
 function buildSegments(
@@ -852,16 +909,17 @@ function buildSegments(
 
 async function handleSearch() {
   const q = query.value;
-  if (!q.trim() && !hasActiveFilters.value) {
-    searchError.value = "请输入搜索关键字，或选择日志级别/时间范围进行筛选";
-    return;
-  }
   if (!hasLogSource.value) {
     searchError.value = "请先在左侧拖入日志文件、粘贴堆栈或加载演示样例";
     return;
   }
+  if (!q.trim() && !hasActiveFilters.value) {
+    await loadFullLogFromStart();
+    return;
+  }
 
   searching.value = true;
+  browseMode.value = false;
   activeClusterFocus.value = null;
   searchError.value = null;
   contextError.value = null;
@@ -903,11 +961,18 @@ async function handleSearch() {
   }
 }
 
+function isHighlightedTargetLine(line: {
+  lineNumber: number;
+  isTarget: boolean;
+}): boolean {
+  return !browseMode.value && line.isTarget;
+}
+
 /** 下半部分日志行：整行底色 + 文字色 */
 function lineRowClass(line: { lineNumber: number; isTarget: boolean }): string {
   if (isLineInSelectedRange(line.lineNumber))
     return "bg-sky-500/15 text-slate-950 dark:bg-sky-500/20 dark:text-white";
-  if (line.isTarget)
+  if (isHighlightedTargetLine(line))
     return "bg-rose-500/15 text-slate-950 dark:bg-rose-500/20 dark:text-white";
   if (bookmarkSet.value.has(line.lineNumber))
     return "bg-amber-500/10 text-slate-950 dark:bg-amber-500/15 dark:text-slate-100";
@@ -920,7 +985,7 @@ function lineRowClass(line: { lineNumber: number; isTarget: boolean }): string {
 function lineGutterClass(line: { lineNumber: number; isTarget: boolean }): string {
   if (isLineInSelectedRange(line.lineNumber))
     return "border-sky-500 bg-sky-500/15 dark:bg-sky-500/20";
-  if (line.isTarget)
+  if (isHighlightedTargetLine(line))
     return "border-rose-500 bg-rose-500/15 dark:bg-rose-500/20";
   if (bookmarkSet.value.has(line.lineNumber))
     return "border-amber-500 bg-amber-500/10 dark:bg-amber-500/15";
@@ -961,6 +1026,7 @@ function revealFirstKeyword(
 async function selectMatch(idx: number) {
   if (!searchResult.value) return;
   if (idx < 0 || idx >= searchResult.value.matches.length) return;
+  browseMode.value = false;
   selectedMatchIdx.value = idx;
   const targetLine = searchResult.value.matches[idx].lineNumber;
   currentContextTarget.value = targetLine;
@@ -1003,6 +1069,7 @@ function revealContextTarget(
 
 // 切换「换行」后布局重排，重新定位到目标行关键字
 watch(wordWrap, async () => {
+  if (browseMode.value) return;
   await nextTick();
   const container = contextScrollRef.value;
   const targetEl = container?.querySelector<HTMLElement>(
@@ -1012,9 +1079,11 @@ watch(wordWrap, async () => {
 });
 
 async function loadContext(targetLine: number, scrollToTarget: boolean) {
+  const reqId = ++contextRequestSeq;
   contextLoading.value = true;
   contextError.value = null;
   const clusterFocus = activeClusterFocus.value;
+  const inBrowseMode = browseMode.value;
   try {
     const res = await readLogContext({
       filePath: props.filePath,
@@ -1022,12 +1091,15 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
       targetLine,
       beforeLines: beforeLines.value,
       afterLines: afterLines.value,
-      query: clusterFocus
-        ? clusterFocus.highlightQuery || null
-        : (searchResult.value?.query ?? query.value),
-      caseSensitive: clusterFocus ? false : caseSensitive.value,
-      useRegex: clusterFocus ? false : useRegex.value,
+      query: inBrowseMode
+        ? null
+        : clusterFocus
+          ? clusterFocus.highlightQuery || null
+          : (searchResult.value?.query ?? query.value),
+      caseSensitive: inBrowseMode || clusterFocus ? false : caseSensitive.value,
+      useRegex: inBrowseMode || clusterFocus ? false : useRegex.value,
     });
+    if (reqId !== contextRequestSeq) return;
     contextResult.value = res;
     if (scrollToTarget) {
       await nextTick();
@@ -1040,24 +1112,39 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
       }
     }
   } catch (err) {
+    if (reqId !== contextRequestSeq) return;
     contextError.value = String(err);
   } finally {
-    contextLoading.value = false;
+    if (reqId === contextRequestSeq) {
+      contextLoading.value = false;
+    }
   }
 }
 
 async function loadMoreBefore() {
   const target = currentContextTarget.value ?? contextResult.value?.targetLine;
-  if (!target) return;
+  if (!target || contextLoading.value) return;
   beforeLines.value += 60;
   await loadContext(target, false);
 }
 
 async function loadMoreAfter() {
   const target = currentContextTarget.value ?? contextResult.value?.targetLine;
-  if (!target) return;
-  afterLines.value += 60;
+  if (!target || contextLoading.value) return;
+  afterLines.value += browseMode.value ? BROWSE_PAGE_SIZE : 60;
   await loadContext(target, false);
+}
+
+function handleContextScroll() {
+  if (!browseMode.value || contextLoading.value) return;
+  const res = contextResult.value;
+  if (!res || !res.hasMoreAfter) return;
+  if (res.lines.length >= BROWSE_AUTO_LOAD_LIMIT) return;
+  const el = contextScrollRef.value;
+  if (!el) return;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+    void loadMoreAfter();
+  }
 }
 
 function stepMatch(delta: number) {
@@ -1244,7 +1331,7 @@ onBeforeUnmount(() => {
           <input
             v-model="query"
             type="text"
-            placeholder="输入关键字（支持 | 分隔多词分色高亮，如 595628126|ERROR）、TraceId 或正则..."
+            placeholder="输入关键字（| 或匹配，& 同行且匹配，如 TraceId & 经济事项）或正则..."
             class="w-full min-w-0 bg-transparent text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none"
             @keydown.enter="handleSearch"
           />
@@ -1315,9 +1402,14 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          v-if="searchResult || searchError || activeClusterFocus || contextResult"
+          v-if="
+            searchResult ||
+            searchError ||
+            activeClusterFocus ||
+            (contextResult && !browseMode)
+          "
           type="button"
-          title="清空搜索结果"
+          title="清空搜索结果，回到从第 1 行浏览全文"
           :disabled="searching"
           class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 transition hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:border-rose-500/60 dark:hover:bg-rose-500/10 dark:hover:text-rose-300 disabled:opacity-50"
           @click="clearSearchResults"
@@ -1458,7 +1550,7 @@ onBeforeUnmount(() => {
                   <div
                     class="px-2 py-1 text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400"
                   >
-                    常用组合筛选（多词 | · 级别 · 时间 · 排除）
+                    常用组合筛选（| 或 · & 同行且 · 级别 · 时间 · 排除）
                   </div>
                   <div class="space-y-0.5">
                     <div
@@ -1649,7 +1741,7 @@ onBeforeUnmount(() => {
       <!-- Row 3: Search History Pills -->
       <div
         v-if="historyItems.length > 0"
-        class="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]"
+        class="scrollbar-slim flex shrink-0 items-center gap-1.5 overflow-x-auto pb-1.5 text-[11px]"
       >
         <span
           class="flex shrink-0 items-center gap-1 text-slate-400 dark:text-slate-500"
@@ -1821,6 +1913,19 @@ onBeforeUnmount(() => {
               列表展示前 {{ searchResult.matches.length }} 行
             </span>
           </span>
+          <span v-else-if="contextResult && browseMode">
+            正在浏览
+            <span class="font-mono text-slate-700 dark:text-slate-200">{{
+              fileName || "粘贴日志文本"
+            }}</span>
+            全文 · 已加载
+            <span class="font-mono text-slate-700 dark:text-slate-200"
+              >L{{ contextResult.startLine }}~L{{ contextResult.endLine }}</span
+            >
+            <span v-if="contextResult.hasMoreAfter">
+              （向下滚动或点击底部继续加载，输入条件可精准过滤）
+            </span>
+          </span>
           <span v-else-if="contextResult">
             已直达
             <span class="font-mono text-slate-700 dark:text-slate-200"
@@ -1832,7 +1937,7 @@ onBeforeUnmount(() => {
             <span class="font-mono text-slate-700 dark:text-slate-200">{{
               fileName || "粘贴日志文本"
             }}</span>
-            · 支持 <code class="font-mono">|</code> 多词分色高亮与行号直达
+            · 支持 <code class="font-mono">|</code> 或匹配、<code class="font-mono">&amp;</code> 同行且匹配分色高亮与行号直达
           </span>
 
           <!-- Multi-term Color Legend -->
@@ -2000,8 +2105,17 @@ onBeforeUnmount(() => {
         >
           <div class="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-300">
             <span v-if="contextResult" class="font-mono">
+              <span
+                v-if="browseMode"
+                class="mr-1 font-sans text-sky-600 dark:text-sky-400 font-medium"
+              >
+                全文浏览
+              </span>
               L{{ contextResult.startLine }}~{{ contextResult.endLine }}
-              <span class="ml-1 text-rose-600 dark:text-rose-400 font-semibold">
+              <span
+                v-if="!browseMode"
+                class="ml-1 text-rose-600 dark:text-rose-400 font-semibold"
+              >
                 (定位 L{{ contextResult.targetLine }})
               </span>
             </span>
@@ -2251,6 +2365,7 @@ onBeforeUnmount(() => {
           ref="contextScrollRef"
           class="flex-1 overflow-auto font-mono text-[11px] leading-5"
           @mouseup="handleContextMouseUp"
+          @scroll="handleContextScroll"
         >
           <div
             v-if="contextResult.hasMoreBefore"
@@ -2315,7 +2430,7 @@ onBeforeUnmount(() => {
                     :class="
                       isLineInSelectedRange(line.lineNumber)
                         ? 'font-bold text-sky-600 dark:text-sky-400'
-                        : line.isTarget
+                        : isHighlightedTargetLine(line)
                           ? 'font-bold text-rose-600 dark:text-rose-400'
                           : bookmarkSet.has(line.lineNumber)
                             ? 'font-semibold text-amber-600 dark:text-amber-400'
@@ -2356,7 +2471,7 @@ onBeforeUnmount(() => {
               @click="loadMoreAfter"
             >
               <ArrowDown class="h-3 w-3" />
-              向下加载更多 60 行
+              向下加载更多 {{ browseMode ? BROWSE_PAGE_SIZE : 60 }} 行
             </button>
           </div>
         </div>
