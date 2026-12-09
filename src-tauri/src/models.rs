@@ -278,6 +278,17 @@ pub struct LogSearchMatch {
     pub line_number: usize,
     pub content: String,
     pub ranges: Vec<HighlightSpan>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileLineTarget {
+    pub file_path: String,
+    pub line_numbers: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +343,10 @@ pub struct TraceTimelineSummary {
     pub first_timestamp: String,
     pub last_timestamp: String,
     pub first_error_line: Option<usize>,
+    #[serde(default)]
+    pub first_error_file_path: Option<String>,
+    #[serde(default)]
+    pub involved_files: Vec<String>,
     pub sanitized_hits: usize,
     pub truncated: bool,
     pub timeline_preview: String,

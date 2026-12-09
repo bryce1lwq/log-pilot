@@ -1,6 +1,6 @@
 use crate::models::{
-    ExportLogResult, HighlightSpan, LogContextLine, LogContextResult, LogSearchMatch,
-    LogSearchResult, SearchGroundingMeta, TraceTimelineSummary,
+    ExportLogResult, FileLineTarget, HighlightSpan, LogContextLine, LogContextResult,
+    LogSearchMatch, LogSearchResult, SearchGroundingMeta, TraceTimelineSummary,
 };
 use crate::sanitizer;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const READ_BUF_SIZE: usize = 512 * 1024;
@@ -1042,6 +1042,8 @@ impl CompiledSearch {
         &self,
         line: &[u8],
         line_number: usize,
+        file_path: Option<&str>,
+        file_name: Option<&str>,
         inherited_level: &mut Option<LogLevel>,
         inherited_ts: &mut Option<LineTimestamp>,
         matches: &mut Vec<LogSearchMatch>,
@@ -1065,12 +1067,20 @@ impl CompiledSearch {
                     line_number,
                     content: display,
                     ranges,
+                    file_path: file_path.map(ToString::to_string),
+                    file_name: file_name.map(ToString::to_string),
                 });
             } else {
                 *truncated = true;
             }
         }
     }
+}
+
+fn file_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 pub fn search_log_file(
@@ -1080,6 +1090,9 @@ pub fn search_log_file(
 ) -> Result<LogSearchResult, String> {
     let compiled = CompiledSearch::compile(query, opts)?;
     let start = Instant::now();
+
+    let path_str = path.to_string_lossy().into_owned();
+    let fname = file_display_name(path);
 
     let mut total_matches = 0usize;
     let mut matched_lines = 0usize;
@@ -1092,6 +1105,8 @@ pub fn search_log_file(
         compiled.evaluate_line_bytes(
             line,
             line_number,
+            Some(&path_str),
+            Some(&fname),
             &mut inherited_level,
             &mut inherited_ts,
             &mut matches,
@@ -1101,6 +1116,60 @@ pub fn search_log_file(
         );
         Ok(true)
     })?;
+
+    Ok(LogSearchResult {
+        query: query.to_string(),
+        terms: compiled.terms(),
+        total_matches,
+        matched_lines,
+        truncated,
+        elapsed_ms: start.elapsed().as_millis(),
+        matches,
+    })
+}
+
+pub fn search_log_files(
+    file_paths: &[PathBuf],
+    query: &str,
+    opts: &SearchFilterOptions,
+) -> Result<LogSearchResult, String> {
+    if file_paths.is_empty() {
+        return Err("请先导入日志文件后再搜索".to_string());
+    }
+    if file_paths.len() == 1 {
+        return search_log_file(&file_paths[0], query, opts);
+    }
+
+    let compiled = CompiledSearch::compile(query, opts)?;
+    let start = Instant::now();
+
+    let mut total_matches = 0usize;
+    let mut matched_lines = 0usize;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    for path in file_paths {
+        let path_str = path.to_string_lossy().into_owned();
+        let fname = file_display_name(path);
+        let mut inherited_level = None;
+        let mut inherited_ts = None;
+
+        stream_file_lines(path, |line_number, line| {
+            compiled.evaluate_line_bytes(
+                line,
+                line_number,
+                Some(&path_str),
+                Some(&fname),
+                &mut inherited_level,
+                &mut inherited_ts,
+                &mut matches,
+                &mut total_matches,
+                &mut matched_lines,
+                &mut truncated,
+            );
+            Ok(true)
+        })?;
+    }
 
     Ok(LogSearchResult {
         query: query.to_string(),
@@ -1134,6 +1203,8 @@ pub fn search_raw_text(
         compiled.evaluate_line_bytes(
             line,
             line_number,
+            None,
+            None,
             &mut inherited_level,
             &mut inherited_ts,
             &mut matches,
@@ -1403,6 +1474,8 @@ pub fn load_lines_by_numbers(
 
     let mut matches = Vec::with_capacity(targets.len());
     let mut cursor = 0usize;
+    let path_str_opt = file_path.map(|p| p.to_string_lossy().into_owned());
+    let file_name_opt = file_path.map(file_display_name);
 
     let mut collect_line = |line_number: usize, line_bytes: &[u8]| -> Result<bool, String> {
         while cursor < targets.len() && targets[cursor] < line_number {
@@ -1422,6 +1495,8 @@ pub fn load_lines_by_numbers(
                 line_number,
                 content: display,
                 ranges,
+                file_path: path_str_opt.clone(),
+                file_name: file_name_opt.clone(),
             });
             cursor += 1;
             if cursor >= targets.len() {
@@ -1443,6 +1518,90 @@ pub fn load_lines_by_numbers(
         }
     } else {
         return Err("当前没有可读取的日志来源".to_string());
+    }
+
+    let loaded = matches.len();
+    let reported_total = total_count.unwrap_or(loaded).max(loaded);
+    Ok(LogSearchResult {
+        query: query_str,
+        terms,
+        total_matches: reported_total,
+        matched_lines: reported_total,
+        truncated: reported_total > loaded,
+        elapsed_ms: start.elapsed().as_millis(),
+        matches,
+    })
+}
+
+pub fn load_lines_by_file_targets(
+    file_targets: &[FileLineTarget],
+    highlight_query: Option<&str>,
+    total_count: Option<usize>,
+) -> Result<LogSearchResult, String> {
+    let start = Instant::now();
+    let matcher = highlight_query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .and_then(|q| MultiTermMatcher::build(q, false, false).ok());
+
+    let query_str = highlight_query
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let terms = matcher
+        .as_ref()
+        .map(|m| m.terms.clone())
+        .unwrap_or_default();
+
+    let mut matches = Vec::new();
+    const MAX_COMBINED_LINES: usize = 1000;
+
+    for ft in file_targets {
+        if matches.len() >= MAX_COMBINED_LINES {
+            break;
+        }
+        if ft.file_path.trim().is_empty() {
+            continue;
+        }
+        let mut targets: Vec<usize> = ft.line_numbers.iter().copied().filter(|&n| n > 0).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(&ft.file_path);
+        let path_str = path.to_string_lossy().into_owned();
+        let fname = file_display_name(&path);
+        let mut cursor = 0usize;
+
+        stream_file_lines(&path, |line_number, line_bytes| {
+            while cursor < targets.len() && targets[cursor] < line_number {
+                cursor += 1;
+            }
+            if cursor >= targets.len() || matches.len() >= MAX_COMBINED_LINES {
+                return Ok(false);
+            }
+            if line_number == targets[cursor] {
+                let text = bytes_to_cow_str(line_bytes);
+                let display = cap_display_line(&text);
+                let ranges = matcher
+                    .as_ref()
+                    .map(|m| m.find_utf16_spans(&display))
+                    .unwrap_or_default();
+                matches.push(LogSearchMatch {
+                    line_number,
+                    content: display,
+                    ranges,
+                    file_path: Some(path_str.clone()),
+                    file_name: Some(fname.clone()),
+                });
+                cursor += 1;
+                if cursor >= targets.len() || matches.len() >= MAX_COMBINED_LINES {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
     }
 
     let loaded = matches.len();
@@ -1605,6 +1764,179 @@ pub fn export_filtered_log(
     }
 
     write_intervals_export(file_path, raw_text, &matched_nums, safe_radius, output_path)
+}
+
+fn write_multi_file_intervals_export(
+    per_file_matches: &[(PathBuf, Vec<usize>)],
+    safe_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    let total_matched: usize = per_file_matches.iter().map(|(_, nums)| nums.len()).sum();
+    let hit_files = per_file_matches
+        .iter()
+        .filter(|(_, nums)| !nums.is_empty())
+        .count();
+    if total_matched == 0 {
+        return Err("当前筛选条件无命中行，未生成导出文件".to_string());
+    }
+
+    let out_file =
+        File::create(output_path).map_err(|e| format!("无法创建导出文件: {e}"))?;
+    let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
+
+    writeln!(
+        writer,
+        "# LogPilot 精简日志导出 | 涉及 {} 个文件 | 命中 {} 行 | 前后文半径 {} 行",
+        hit_files, total_matched, safe_radius
+    )
+    .map_err(|e| format!("写入导出文件失败: {e}"))?;
+
+    let mut exported_lines = 0usize;
+    let mut wrote_any_file = false;
+
+    for (path, matched_nums) in per_file_matches {
+        if matched_nums.is_empty() {
+            continue;
+        }
+        let intervals = merge_line_intervals(matched_nums, safe_radius);
+        let fname = file_display_name(path);
+        if wrote_any_file {
+            writeln!(writer).map_err(|e| format!("写入导出文件失败: {e}"))?;
+        }
+        writeln!(
+            writer,
+            "================ {}（命中 {} 行）================",
+            fname,
+            matched_nums.len()
+        )
+        .map_err(|e| format!("写入导出文件失败: {e}"))?;
+        wrote_any_file = true;
+
+        let mut interval_idx = 0usize;
+        let mut wrote_any_block = false;
+
+        stream_file_lines(path, |line_number, line_bytes| {
+            while interval_idx < intervals.len() && line_number > intervals[interval_idx].1 {
+                interval_idx += 1;
+            }
+            if interval_idx >= intervals.len() {
+                return Ok(false);
+            }
+            let (start, end) = intervals[interval_idx];
+            if line_number >= start && line_number <= end {
+                if line_number == start {
+                    if wrote_any_block {
+                        writeln!(writer).map_err(|e| format!("写入导出文件失败: {e}"))?;
+                    }
+                    if safe_radius > 0 {
+                        writeln!(writer, "===== {fname} 第 {start} ~ {end} 行 =====")
+                            .map_err(|e| format!("写入导出文件失败: {e}"))?;
+                    }
+                    wrote_any_block = true;
+                }
+                let text = bytes_to_cow_str(line_bytes);
+                writeln!(writer, "[L{line_number}] {text}")
+                    .map_err(|e| format!("写入导出文件失败: {e}"))?;
+                exported_lines += 1;
+            }
+            Ok(true)
+        })?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("刷新导出文件失败: {e}"))?;
+    drop(writer);
+
+    let file_size_bytes = std::fs::metadata(output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Ok(ExportLogResult {
+        output_path: output_path.to_string_lossy().into_owned(),
+        exported_lines,
+        matched_lines: total_matched,
+        file_size_bytes,
+    })
+}
+
+pub fn export_lines_by_file_targets(
+    file_targets: &[FileLineTarget],
+    context_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    let mut per_file: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    for ft in file_targets {
+        if ft.file_path.trim().is_empty() {
+            continue;
+        }
+        let mut nums: Vec<usize> = ft.line_numbers.iter().copied().filter(|&n| n > 0).collect();
+        nums.sort_unstable();
+        nums.dedup();
+        if !nums.is_empty() {
+            per_file.push((PathBuf::from(&ft.file_path), nums));
+        }
+    }
+    if per_file.is_empty() {
+        return Err("当前异常聚类无有效行号可导出".to_string());
+    }
+    let safe_radius = context_radius.min(50);
+    write_multi_file_intervals_export(&per_file, safe_radius, output_path)
+}
+
+pub fn export_filtered_logs_multi(
+    file_paths: &[PathBuf],
+    query: &str,
+    opts: &SearchFilterOptions,
+    context_radius: usize,
+    output_path: &Path,
+) -> Result<ExportLogResult, String> {
+    if file_paths.is_empty() {
+        return Err("当前没有可导出的日志来源".to_string());
+    }
+    if file_paths.len() == 1 {
+        return export_filtered_log(
+            Some(&file_paths[0]),
+            None,
+            query,
+            opts,
+            context_radius,
+            output_path,
+        );
+    }
+
+    let compiled = CompiledSearch::compile(query, opts)?;
+    let safe_radius = context_radius.min(50);
+    let mut per_file: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    let mut total_collected = 0usize;
+
+    for path in file_paths {
+        if total_collected >= 10_000 {
+            break;
+        }
+        let mut matched_nums: Vec<usize> = Vec::new();
+        let mut inherited_level = None;
+        let mut inherited_ts = None;
+        stream_file_lines(path, |line_number, line| {
+            if compiled.match_hits_for_bytes(line, &mut inherited_level, &mut inherited_ts) > 0 {
+                matched_nums.push(line_number);
+                total_collected += 1;
+                if total_collected >= 10_000 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if !matched_nums.is_empty() {
+            per_file.push((path.clone(), matched_nums));
+        }
+    }
+
+    if per_file.is_empty() {
+        return Err("当前筛选条件无命中行，未生成导出文件".to_string());
+    }
+
+    write_multi_file_intervals_export(&per_file, safe_radius, output_path)
 }
 
 fn format_line_timestamp(ts: &LineTimestamp) -> String {
@@ -1785,6 +2117,11 @@ pub fn extract_trace_timeline(
     }
 
     let sanitized = sanitizer::sanitize_text(timeline_buf.trim_end());
+    let involved_files = file_path
+        .map(|p| vec![file_display_name(p)])
+        .unwrap_or_default();
+    let first_error_file_path = first_error_line
+        .and_then(|_| file_path.map(|p| p.to_string_lossy().into_owned()));
     Ok(TraceTimelineSummary {
         trace_id: trimmed_id.to_string(),
         total_events,
@@ -1801,6 +2138,242 @@ pub fn extract_trace_timeline(
             last_timestamp
         },
         first_error_line,
+        first_error_file_path,
+        involved_files,
+        sanitized_hits: sanitized.total_hits,
+        truncated,
+        timeline_preview: sanitized.sanitized_text,
+    })
+}
+
+struct TraceEventEntry {
+    sort_ts: String,
+    display_ts: String,
+    file_order: usize,
+    file_name: String,
+    file_path: String,
+    line_number: usize,
+    is_error: bool,
+    is_warn: bool,
+    lines: Vec<(usize, String)>,
+}
+
+pub fn extract_trace_timeline_multi(
+    file_paths: &[PathBuf],
+    raw_text: Option<&str>,
+    trace_id: &str,
+) -> Result<TraceTimelineSummary, String> {
+    if file_paths.is_empty() {
+        return extract_trace_timeline(None, raw_text, trace_id);
+    }
+    if file_paths.len() == 1 {
+        return extract_trace_timeline(Some(&file_paths[0]), None, trace_id);
+    }
+
+    const MAX_EVENTS_PER_FILE: usize = 80;
+    const MAX_TOTAL_EVENTS: usize = 80;
+    const MAX_CONT_LINES_PER_EVENT: usize = 20;
+    const MAX_LINE_CHARS: usize = 460;
+    const MAX_TOTAL_CHARS: usize = 16_000;
+
+    let trimmed_id = trace_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("TraceId 不能为空".to_string());
+    }
+
+    let matcher = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build([trimmed_id])
+        .map_err(|e| format!("构造 TraceId 匹配器失败: {e}"))?;
+
+    let mut total_events = 0usize;
+    let mut error_events = 0usize;
+    let mut warn_events = 0usize;
+    let mut truncated = false;
+    let mut involved_files: Vec<String> = Vec::new();
+    let mut all_events: Vec<TraceEventEntry> = Vec::new();
+
+    for (file_order, path) in file_paths.iter().enumerate() {
+        let fname = file_display_name(path);
+        let fpath_str = path.to_string_lossy().into_owned();
+        let mut file_events: Vec<TraceEventEntry> = Vec::new();
+        let mut in_target = false;
+        let mut capturing = false;
+        let mut cont_count = 0usize;
+        let mut file_hit = false;
+
+        stream_file_lines(path, |line_number, line| {
+            let detected_ts = LineTimestamp::detect_bytes(line);
+            if let Some(ts) = detected_ts {
+                if matcher.is_match(line) {
+                    total_events += 1;
+                    file_hit = true;
+                    in_target = true;
+                    cont_count = 0;
+
+                    let ts_str = format_line_timestamp(&ts);
+                    let lvl = LogLevel::detect_bytes(line);
+                    let is_err = matches!(lvl, Some(LogLevel::Error));
+                    let is_warn = matches!(lvl, Some(LogLevel::Warn));
+                    if is_err {
+                        error_events += 1;
+                    } else if is_warn {
+                        warn_events += 1;
+                    }
+
+                    if file_events.len() < MAX_EVENTS_PER_FILE {
+                        capturing = true;
+                        let text = truncate_trace_line(&bytes_to_cow_str(line), MAX_LINE_CHARS);
+                        file_events.push(TraceEventEntry {
+                            sort_ts: ts_str.clone(),
+                            display_ts: ts_str,
+                            file_order,
+                            file_name: fname.clone(),
+                            file_path: fpath_str.clone(),
+                            line_number,
+                            is_error: is_err,
+                            is_warn,
+                            lines: vec![(line_number, text)],
+                        });
+                    } else {
+                        capturing = false;
+                        truncated = true;
+                    }
+                } else {
+                    in_target = false;
+                    capturing = false;
+                }
+                return Ok(true);
+            }
+
+            if in_target {
+                let looks_exc = line.windows(9).any(|w| w == b"Exception")
+                    || line.starts_with(b"Caused by:");
+                if let Some(last_ev) = file_events.last_mut() {
+                    if looks_exc {
+                        last_ev.is_error = true;
+                    }
+                    if capturing {
+                        if cont_count < MAX_CONT_LINES_PER_EVENT {
+                            cont_count += 1;
+                            let text =
+                                truncate_trace_line(&bytes_to_cow_str(line), MAX_LINE_CHARS);
+                            last_ev.lines.push((line_number, text));
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+
+            if matcher.is_match(line) {
+                total_events += 1;
+                file_hit = true;
+                in_target = true;
+                cont_count = 0;
+                let lvl = LogLevel::detect_bytes(line);
+                let is_err = matches!(lvl, Some(LogLevel::Error));
+                let is_warn = matches!(lvl, Some(LogLevel::Warn));
+                if is_err {
+                    error_events += 1;
+                } else if is_warn {
+                    warn_events += 1;
+                }
+                if file_events.len() < MAX_EVENTS_PER_FILE {
+                    capturing = true;
+                    let text = truncate_trace_line(&bytes_to_cow_str(line), MAX_LINE_CHARS);
+                    file_events.push(TraceEventEntry {
+                        sort_ts: "9999-99-99 99:99:99".to_string(),
+                        display_ts: String::new(),
+                        file_order,
+                        file_name: fname.clone(),
+                        file_path: fpath_str.clone(),
+                        line_number,
+                        is_error: is_err,
+                        is_warn,
+                        lines: vec![(line_number, text)],
+                    });
+                } else {
+                    capturing = false;
+                    truncated = true;
+                }
+            }
+
+            Ok(true)
+        })?;
+
+        if file_hit {
+            involved_files.push(fname);
+            all_events.extend(file_events);
+        }
+    }
+
+    if total_events == 0 {
+        return Err(format!(
+            "未在已导入日志中找到与 TraceId「{trimmed_id}」相关的记录"
+        ));
+    }
+
+    // Merge chronologically across services while preserving file/line order on timestamp ties
+    all_events.sort_by(|a, b| {
+        a.sort_ts
+            .cmp(&b.sort_ts)
+            .then_with(|| a.file_order.cmp(&b.file_order))
+            .then_with(|| a.line_number.cmp(&b.line_number))
+    });
+
+    if all_events.len() > MAX_TOTAL_EVENTS {
+        all_events.truncate(MAX_TOTAL_EVENTS);
+        truncated = true;
+    }
+
+    let first_timestamp = all_events
+        .iter()
+        .find(|e| !e.display_ts.is_empty())
+        .map(|e| e.display_ts.clone())
+        .unwrap_or_else(|| "未知".to_string());
+    let last_timestamp = all_events
+        .iter()
+        .rev()
+        .find(|e| !e.display_ts.is_empty())
+        .map(|e| e.display_ts.clone())
+        .unwrap_or_else(|| "未知".to_string());
+
+    let first_err = all_events.iter().find(|e| e.is_error);
+    let first_error_line = first_err.map(|e| e.line_number);
+    let first_error_file_path = first_err.map(|e| e.file_path.clone());
+    let _ = all_events.iter().filter(|e| e.is_warn).count();
+
+    let mut timeline_buf = String::new();
+    let mut total_chars = 0usize;
+    for ev in &all_events {
+        for (ln, text) in &ev.lines {
+            let entry = format!("[{} L{}] {}\n", ev.file_name, ln, text);
+            let entry_chars = entry.chars().count();
+            if total_chars + entry_chars > MAX_TOTAL_CHARS {
+                truncated = true;
+                break;
+            }
+            timeline_buf.push_str(&entry);
+            total_chars += entry_chars;
+        }
+        if total_chars >= MAX_TOTAL_CHARS {
+            break;
+        }
+    }
+
+    let sanitized = sanitizer::sanitize_text(timeline_buf.trim_end());
+    Ok(TraceTimelineSummary {
+        trace_id: trimmed_id.to_string(),
+        total_events,
+        error_events,
+        warn_events,
+        first_timestamp,
+        last_timestamp,
+        first_error_line,
+        first_error_file_path,
+        involved_files,
         sanitized_hits: sanitized.total_hits,
         truncated,
         timeline_preview: sanitized.sanitized_text,
@@ -1983,6 +2556,52 @@ pub fn extract_search_grounding_meta(
         top_exceptions: cleaned_exceptions,
         sample_headers,
     }
+}
+
+pub fn extract_search_grounding_meta_multi(
+    file_paths: &[PathBuf],
+    raw_text: Option<&str>,
+    top_exceptions: &[String],
+) -> SearchGroundingMeta {
+    if file_paths.is_empty() {
+        return extract_search_grounding_meta(None, raw_text, top_exceptions);
+    }
+    if file_paths.len() == 1 {
+        return extract_search_grounding_meta(Some(&file_paths[0]), None, top_exceptions);
+    }
+
+    let mut merged = SearchGroundingMeta::default();
+    for (idx, path) in file_paths.iter().take(8).enumerate() {
+        let one = extract_search_grounding_meta(
+            Some(path),
+            None,
+            if idx == 0 { top_exceptions } else { &[] },
+        );
+        if idx == 0 {
+            merged.top_exceptions = one.top_exceptions;
+        }
+        if let Some(ft) = one.first_timestamp {
+            match &merged.first_timestamp {
+                Some(cur) if cur <= &ft => {}
+                _ => merged.first_timestamp = Some(ft),
+            }
+        }
+        if let Some(lt) = one.last_timestamp {
+            match &merged.last_timestamp {
+                Some(cur) if cur >= &lt => {}
+                _ => merged.last_timestamp = Some(lt),
+            }
+        }
+        for header in one.sample_headers {
+            if merged.sample_headers.len() >= 3 {
+                break;
+            }
+            if !merged.sample_headers.iter().any(|h| h == &header) {
+                merged.sample_headers.push(header);
+            }
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -2319,5 +2938,124 @@ java.lang.NullPointerException: budgetLimit is null\r\n\
         let regex_res = search_raw_text(regex_log, "a=1&b=2", &regex_opts).unwrap();
         assert_eq!(regex_res.matched_lines, 1);
         assert_eq!(regex_res.matches[0].line_number, 1);
+    }
+
+    #[test]
+    fn searches_exports_and_merges_trace_timeline_across_multiple_files() {
+        let tmp_a = env::temp_dir().join("log_pilot_multi_svc_a.log");
+        let tmp_b = env::temp_dir().join("log_pilot_multi_svc_b.log");
+        let tmp_out = env::temp_dir().join("log_pilot_multi_export.log");
+
+        let log_a = "\u{FEFF}2026-12-09 10:00:01 INFO [svc-a] [TID: TR-MULTI-01] 发起直通报销请求 phone=13812345678\r\n\
+2026-12-09 10:00:04 ERROR [svc-a] [TID: TR-MULTI-01] 直通报销 Feign 回调失败\r\n\
+2026-12-09 10:00:05 INFO [svc-a] normal heartbeat\r\n";
+
+        let log_b = "2026-12-09 10:00:02 INFO [svc-b] [TID: TR-MULTI-01] 收到直通报销入参\n\
+2026-12-09 10:00:03 ERROR [svc-b] [TID: TR-MULTI-01] 直通预算校验超时\n\
+java.net.SocketTimeoutException: Read timed out\n\
+2026-12-09 10:00:09 INFO [svc-b] tail line\n";
+
+        fs::write(&tmp_a, log_a).unwrap();
+        fs::write(&tmp_b, log_b).unwrap();
+
+        let paths = vec![tmp_a.clone(), tmp_b.clone()];
+
+        // 1. Multi-file search preserves file order & populates file_path / file_name
+        let res = search_log_files(
+            &paths,
+            "TR-MULTI-01 & 直通",
+            &SearchFilterOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(res.matched_lines, 4);
+        assert_eq!(
+            res.matches[0].file_name.as_deref(),
+            Some("log_pilot_multi_svc_a.log")
+        );
+        assert_eq!(res.matches[0].line_number, 1);
+        assert_eq!(
+            res.matches[1].file_name.as_deref(),
+            Some("log_pilot_multi_svc_a.log")
+        );
+        assert_eq!(res.matches[1].line_number, 2);
+        assert_eq!(
+            res.matches[2].file_name.as_deref(),
+            Some("log_pilot_multi_svc_b.log")
+        );
+        assert_eq!(res.matches[2].line_number, 1);
+        assert_eq!(res.matches[3].line_number, 2);
+
+        // 2. Multi-file load_lines_by_file_targets
+        let targets = vec![
+            FileLineTarget {
+                file_path: tmp_a.to_string_lossy().into_owned(),
+                line_numbers: vec![2],
+            },
+            FileLineTarget {
+                file_path: tmp_b.to_string_lossy().into_owned(),
+                line_numbers: vec![2],
+            },
+        ];
+        let loaded = load_lines_by_file_targets(&targets, Some("直通"), Some(2)).unwrap();
+        assert_eq!(loaded.matches.len(), 2);
+        assert_eq!(
+            loaded.matches[0].file_name.as_deref(),
+            Some("log_pilot_multi_svc_a.log")
+        );
+        assert_eq!(
+            loaded.matches[1].file_name.as_deref(),
+            Some("log_pilot_multi_svc_b.log")
+        );
+
+        // 3. Multi-file sectioned export
+        let exported = export_filtered_logs_multi(
+            &paths,
+            "TR-MULTI-01 & 直通",
+            &SearchFilterOptions {
+                level: Some("ERROR".to_string()),
+                ..Default::default()
+            },
+            0,
+            &tmp_out,
+        )
+        .unwrap();
+        assert_eq!(exported.matched_lines, 2);
+        let written = fs::read_to_string(&tmp_out).unwrap();
+        assert!(written.contains("log_pilot_multi_svc_a.log"));
+        assert!(written.contains("log_pilot_multi_svc_b.log"));
+
+        // 4. Multi-file TraceId timeline merges chronologically across services
+        let trace = extract_trace_timeline_multi(&paths, None, "TR-MULTI-01").unwrap();
+        assert_eq!(trace.total_events, 4);
+        assert_eq!(trace.error_events, 2);
+        assert_eq!(trace.involved_files.len(), 2);
+        assert_eq!(trace.first_timestamp, "2026-12-09 10:00:01");
+        assert_eq!(trace.last_timestamp, "2026-12-09 10:00:04");
+        // Earliest error occurred at 10:00:03 in svc_b (line 2), before svc_a's 10:00:04!
+        assert_eq!(trace.first_error_line, Some(2));
+        assert_eq!(
+            trace.first_error_file_path.as_deref(),
+            Some(tmp_b.to_string_lossy().as_ref())
+        );
+        assert!(!trace.timeline_preview.contains("13812345678"));
+        assert!(trace.timeline_preview.contains("[log_pilot_multi_svc_b.log L2]"));
+        let idx_b_err = trace
+            .timeline_preview
+            .find("[log_pilot_multi_svc_b.log L2]")
+            .unwrap();
+        let idx_a_err = trace
+            .timeline_preview
+            .find("[log_pilot_multi_svc_a.log L2]")
+            .unwrap();
+        assert!(idx_b_err < idx_a_err);
+
+        // 5. Multi-file grounding merges earliest & latest timestamps
+        let meta = extract_search_grounding_meta_multi(&paths, None, &[]);
+        assert_eq!(meta.first_timestamp.as_deref(), Some("2026-12-09 10:00:01"));
+        assert_eq!(meta.last_timestamp.as_deref(), Some("2026-12-09 10:00:09"));
+
+        let _ = fs::remove_file(&tmp_a);
+        let _ = fs::remove_file(&tmp_b);
+        let _ = fs::remove_file(&tmp_out);
     }
 }

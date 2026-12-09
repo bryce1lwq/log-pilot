@@ -8,6 +8,7 @@ import type {
   DiagnosisCase,
   ErrorCluster,
   ExportLogResult,
+  FileLineTarget,
   LlmModelsResult,
   LlmTestResult,
   LogContextResult,
@@ -57,6 +58,7 @@ export async function parsePastedLog(
 
 export async function searchLogKeywords(params: {
   filePath?: string | null;
+  filePaths?: string[] | null;
   rawText?: string | null;
   query: string;
   caseSensitive: boolean;
@@ -69,6 +71,7 @@ export async function searchLogKeywords(params: {
 }): Promise<LogSearchResult> {
   return invoke<LogSearchResult>("search_log_keywords", {
     filePath: params.filePath ?? null,
+    filePaths: params.filePaths ?? null,
     rawText: params.rawText ?? null,
     query: params.query,
     caseSensitive: params.caseSensitive,
@@ -83,6 +86,7 @@ export async function searchLogKeywords(params: {
 
 export async function loadLogLinesByNumbers(params: {
   filePath?: string | null;
+  fileTargets?: FileLineTarget[] | null;
   rawText?: string | null;
   lineNumbers: number[];
   highlightQuery?: string | null;
@@ -90,6 +94,7 @@ export async function loadLogLinesByNumbers(params: {
 }): Promise<LogSearchResult> {
   return invoke<LogSearchResult>("load_log_lines_by_numbers", {
     filePath: params.filePath ?? null,
+    fileTargets: params.fileTargets ?? null,
     rawText: params.rawText ?? null,
     lineNumbers: params.lineNumbers,
     highlightQuery: params.highlightQuery ?? null,
@@ -99,6 +104,7 @@ export async function loadLogLinesByNumbers(params: {
 
 export async function exportLogLinesByNumbers(params: {
   filePath?: string | null;
+  fileTargets?: FileLineTarget[] | null;
   rawText?: string | null;
   lineNumbers: number[];
   contextRadius: number;
@@ -106,6 +112,7 @@ export async function exportLogLinesByNumbers(params: {
 }): Promise<ExportLogResult> {
   return invoke<ExportLogResult>("export_log_lines_by_numbers", {
     filePath: params.filePath ?? null,
+    fileTargets: params.fileTargets ?? null,
     rawText: params.rawText ?? null,
     lineNumbers: params.lineNumbers,
     contextRadius: params.contextRadius,
@@ -151,6 +158,7 @@ export async function pickSaveLogPath(
 
 export async function exportFilteredLog(params: {
   filePath?: string | null;
+  filePaths?: string[] | null;
   rawText?: string | null;
   query: string;
   caseSensitive: boolean;
@@ -164,6 +172,7 @@ export async function exportFilteredLog(params: {
 }): Promise<ExportLogResult> {
   return invoke<ExportLogResult>("export_filtered_log", {
     filePath: params.filePath ?? null,
+    filePaths: params.filePaths ?? null,
     rawText: params.rawText ?? null,
     query: params.query,
     caseSensitive: params.caseSensitive,
@@ -251,11 +260,13 @@ export async function startDiagnosisFollowup(
 
 export async function prepareTraceTimeline(params: {
   filePath?: string | null;
+  filePaths?: string[] | null;
   rawText?: string | null;
   traceId: string;
 }): Promise<TraceTimelineSummary> {
   return invoke<TraceTimelineSummary>("prepare_trace_timeline", {
     filePath: params.filePath ?? null,
+    filePaths: params.filePaths ?? null,
     rawText: params.rawText ?? null,
     traceId: params.traceId,
   });
@@ -277,6 +288,7 @@ export async function startTraceAiAnalysis(
 
 export async function generateAiSearchFilter(params: {
   filePath?: string | null;
+  filePaths?: string[] | null;
   rawText?: string | null;
   naturalQuery: string;
   topExceptions: string[];
@@ -284,6 +296,7 @@ export async function generateAiSearchFilter(params: {
 }): Promise<AiSearchFilterResult> {
   return invoke<AiSearchFilterResult>("generate_ai_search_filter", {
     filePath: params.filePath ?? null,
+    filePaths: params.filePaths ?? null,
     rawText: params.rawText ?? null,
     naturalQuery: params.naturalQuery,
     topExceptions: params.topExceptions,
@@ -323,17 +336,23 @@ export async function setupDemoWorkspace(): Promise<DemoWorkspaceInfo> {
   return invoke<DemoWorkspaceInfo>("setup_demo_workspace");
 }
 
-export async function pickLogFile(): Promise<string | null> {
-  const selected = await open({
-    multiple: false,
+export async function pickLogFiles(): Promise<string[]> {
+  const selected = (await open({
+    multiple: true,
     directory: false,
-    title: "选择 Java 线上日志文件",
+    title: "选择 Java 线上日志文件（支持多选）",
     filters: [
       { name: "日志文件", extensions: ["log", "txt", "out"] },
       { name: "所有文件", extensions: ["*"] },
     ],
-  });
-  return typeof selected === "string" ? selected : null;
+  })) as string | string[] | null;
+  if (typeof selected === "string") {
+    return selected.trim() ? [selected] : [];
+  }
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === "string" && Boolean(p.trim()));
+  }
+  return [];
 }
 
 export async function pickDirectory(title: string): Promise<string | null> {

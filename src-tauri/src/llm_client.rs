@@ -731,9 +731,19 @@ pub fn build_trace_analysis_prompt(summary: &TraceTimelineSummary) -> (String, S
     } else {
         "（完整链路）"
     };
+    let involved_line = if summary.involved_files.len() > 1 {
+        format!(
+            "- 涉及日志文件（{} 个）：{}\n",
+            summary.involved_files.len(),
+            summary.involved_files.join("、")
+        )
+    } else {
+        String::new()
+    };
     let user_prompt = format!(
-        "### TraceId 链路概览\n- TraceId：`{}`\n- 时间跨度：{} ~ {}\n- 命中日志事件：共 {} 条（ERROR {} 条，WARN {} 条）{}\n- 首次异常行号：{}\n- 本地脱敏：已脱敏 {} 处敏感信息\n\n### 已脱敏请求链路时间线\n```text\n{}\n```\n",
+        "### TraceId 链路概览\n- TraceId：`{}`\n{}- 时间跨度：{} ~ {}\n- 命中日志事件：共 {} 条（ERROR {} 条，WARN {} 条）{}\n- 首次异常行号：{}\n- 本地脱敏：已脱敏 {} 处敏感信息\n\n### 已脱敏请求链路时间线\n```text\n{}\n```\n",
         summary.trace_id,
+        involved_line,
         summary.first_timestamp,
         summary.last_timestamp,
         summary.total_events,
@@ -2250,6 +2260,8 @@ DELETE FROM t_expense_bill WHERE id = 1;
             first_timestamp: "2026-12-05 10:00:01".to_string(),
             last_timestamp: "2026-12-05 10:00:02".to_string(),
             first_error_line: Some(42),
+            first_error_file_path: None,
+            involved_files: vec![],
             sanitized_hits: 1,
             truncated: false,
             timeline_preview: "[L42] ERROR SocketTimeoutException".to_string(),

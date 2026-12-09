@@ -7,6 +7,8 @@ defineProps<{
   scanning: boolean;
   progress: ScanProgressEvent | null;
   dragging: boolean;
+  hasFiles?: boolean;
+  scanningLabel?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -41,7 +43,7 @@ function formatMB(bytes: number): string {
     <div v-if="scanning" class="flex flex-col items-center py-3 text-center">
       <Loader2 class="mb-2 h-6 w-6 animate-spin text-sky-500 dark:text-sky-400" />
       <p class="text-xs font-medium text-slate-700 dark:text-slate-200">
-        Rust 引擎正在高速流式扫描大日志...
+        {{ scanningLabel || "Rust 引擎正在高速流式扫描大日志..." }}
       </p>
       <p v-if="progress" class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
         已扫描 {{ progress.linesScanned.toLocaleString() }} 行（{{
@@ -62,10 +64,14 @@ function formatMB(bytes: number): string {
           </div>
           <div>
             <p class="text-xs font-semibold text-slate-800 dark:text-slate-100">
-              拖入大型 Java 日志文件（支持百 MB 级）
+              拖入大型 Java 日志文件（支持多文件与百 MB 级）
             </p>
             <p class="text-[11px] text-slate-500 dark:text-slate-400">
-              Rust 本机流式解析与聚合，零卡顿、不上传原始日志
+              {{
+                hasFiles
+                  ? "新选择或拖入的文件将默认追加到当前列表，自动去重"
+                  : "Rust 本机流式解析与聚合，零卡顿、不上传原始日志"
+              }}
             </p>
           </div>
         </div>
@@ -76,7 +82,7 @@ function formatMB(bytes: number): string {
           class="flex-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition"
           @click="emit('pick-file')"
         >
-          选择日志文件
+          {{ hasFiles ? "+ 追加日志文件" : "选择日志文件" }}
         </button>
         <button
           class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"

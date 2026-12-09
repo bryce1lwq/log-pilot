@@ -33,7 +33,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "reanalyze"): void;
-  (e: "jump-line", lineNumber: number): void;
+  (
+    e: "jump-line",
+    payload: { lineNumber: number; filePath?: string | null }
+  ): void;
 }>();
 
 const showTimeline = ref(false);
@@ -100,6 +103,13 @@ async function copySql(sql: string, idx: number) {
               {{ summary.firstTimestamp }} ~ {{ summary.lastTimestamp }}
             </span>
             <span
+              v-if="summary.involvedFiles && summary.involvedFiles.length > 1"
+              class="rounded bg-violet-100 dark:bg-violet-500/20 px-1.5 py-0.5 font-medium text-violet-700 dark:text-violet-300"
+              :title="summary.involvedFiles.join('\n')"
+            >
+              跨 {{ summary.involvedFiles.length }} 个文件
+            </span>
+            <span
               class="rounded bg-slate-200/70 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-slate-700 dark:text-slate-300"
             >
               共 {{ summary.totalEvents }} 条事件
@@ -136,7 +146,12 @@ async function copySql(sql: string, idx: number) {
             v-if="summary?.firstErrorLine"
             type="button"
             class="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-100 dark:hover:bg-rose-500/20"
-            @click="emit('jump-line', summary.firstErrorLine)"
+            @click="
+              emit('jump-line', {
+                lineNumber: summary.firstErrorLine,
+                filePath: summary.firstErrorFilePath ?? null,
+              })
+            "
           >
             <CornerDownRight class="h-3.5 w-3.5" />
             定位首次报错 L{{ summary.firstErrorLine }}

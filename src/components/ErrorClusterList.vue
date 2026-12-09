@@ -10,21 +10,48 @@ import {
   ArrowUpNarrowWide,
   Sparkles,
   Loader2,
+  X,
+  ChevronDown,
+  ChevronUp,
+  Files,
 } from "lucide-vue-next";
-import type { ErrorCluster, LogScanResult } from "../types";
+import type { ErrorCluster, LogScanResult, LogSourceEntry } from "../types";
+import { fileDotClass, filePillClass } from "../utils/fileColors";
 
 const props = defineProps<{
   scanResult: LogScanResult | null;
   selectedId: string | null;
   triageAnalyzing?: boolean;
   hasTriageReport?: boolean;
+  logSources?: LogSourceEntry[];
+  activeScope?: string;
 }>();
 
 const emit = defineEmits<{
   (e: "select", cluster: ErrorCluster): void;
   (e: "inspect-in-search", cluster: ErrorCluster): void;
   (e: "global-triage"): void;
+  (e: "select-scope", scope: string): void;
+  (e: "remove-source", sourceId: string): void;
+  (e: "clear-all-sources"): void;
 }>();
+
+const fileListExpanded = ref(true);
+
+const isMultiFile = computed(() => (props.logSources?.length ?? 0) > 1);
+
+const totalSummary = computed(() => {
+  const list = props.logSources ?? [];
+  let sizeBytes = 0;
+  let totalLines = 0;
+  let totalErrors = 0;
+  for (const item of list) {
+    sizeBytes += item.scanResult.fileSizeBytes;
+    totalLines += item.scanResult.totalLines;
+    totalErrors += item.scanResult.totalErrorEvents;
+  }
+  return { sizeBytes, totalLines, totalErrors };
+});
 
 const keyword = ref("");
 type SortField = "count" | "lastSeen";
@@ -112,8 +139,164 @@ function formatSize(bytes: number): string {
 
 <template>
   <div class="flex flex-1 flex-col overflow-hidden">
+    <!-- Multi-file Workspace Switcher (shown when >= 2 files imported) -->
     <div
-      v-if="scanResult"
+      v-if="isMultiFile && logSources"
+      class="mb-2.5 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/80 text-[11px]"
+    >
+      <div
+        class="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 px-2.5 py-1.5"
+      >
+        <div class="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+          <Files class="h-3.5 w-3.5 text-sky-500" />
+          <span>已导入日志</span>
+          <span
+            class="rounded-full bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-300"
+          >
+            {{ logSources.length }}
+          </span>
+        </div>
+        <div class="flex items-center gap-2 text-[10px]">
+          <button
+            type="button"
+            class="inline-flex items-center gap-0.5 text-sky-600 dark:text-sky-400 hover:underline"
+            @click="fileListExpanded = !fileListExpanded"
+          >
+            {{ fileListExpanded ? "收起" : "展开" }}
+            <ChevronUp v-if="fileListExpanded" class="h-3 w-3" />
+            <ChevronDown v-else class="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            class="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+            @click="emit('clear-all-sources')"
+          >
+            清空
+          </button>
+        </div>
+      </div>
+
+      <div class="p-1.5 space-y-1">
+        <!-- Scope: All Files (Merged) -->
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition"
+          :class="
+            (activeScope || 'all') === 'all'
+              ? 'border-sky-500/70 bg-sky-50 dark:bg-sky-500/15 text-slate-900 dark:text-slate-100'
+              : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300'
+          "
+          @click="emit('select-scope', 'all')"
+        >
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="inline-flex -space-x-1 shrink-0">
+                <span
+                  v-for="src in logSources.slice(0, 5)"
+                  :key="src.id"
+                  class="inline-block h-2 w-2 rounded-full ring-1 ring-white dark:ring-slate-900"
+                  :class="fileDotClass(src.colorIndex)"
+                />
+              </span>
+              <span class="truncate font-semibold">全部文件（联合视图）</span>
+            </div>
+            <p class="mt-0.5 truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+              {{ formatSize(totalSummary.sizeBytes) }} · {{ totalSummary.totalLines.toLocaleString() }} 行
+            </p>
+          </div>
+          <span
+            class="shrink-0 rounded bg-rose-100 dark:bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+          >
+            {{ totalSummary.totalErrors }} 错
+          </span>
+        </button>
+
+        <!-- Individual File Entries -->
+        <div
+          v-if="fileListExpanded"
+          class="max-h-36 space-y-0.5 overflow-y-auto pr-0.5"
+        >
+          <div
+            v-for="src in logSources"
+            :key="src.id"
+            class="group flex items-center justify-between gap-1 rounded-lg border px-2 py-1 transition"
+            :class="
+              activeScope === src.id
+                ? 'border-sky-500/70 bg-sky-50 dark:bg-sky-500/15'
+                : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/70'
+            "
+          >
+            <button
+              type="button"
+              class="min-w-0 flex-1 text-left"
+              :title="src.filePath || src.fileName"
+              @click="emit('select-scope', src.id)"
+            >
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span
+                  class="h-2 w-2 shrink-0 rounded-full"
+                  :class="fileDotClass(src.colorIndex)"
+                />
+                <span
+                  class="truncate font-medium text-slate-800 dark:text-slate-200"
+                >
+                  {{ src.fileName }}
+                </span>
+              </div>
+              <div
+                class="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono text-[10px] text-slate-500 dark:text-slate-400"
+              >
+                <span>{{ formatSize(src.scanResult.fileSizeBytes) }}</span>
+                <span>·</span>
+                <span>{{ src.scanResult.totalLines.toLocaleString() }} 行</span>
+                <span>·</span>
+                <span class="text-rose-600 dark:text-rose-400">
+                  {{ src.scanResult.totalErrorEvents }} 错
+                </span>
+              </div>
+            </button>
+            <button
+              type="button"
+              title="从列表中移除此文件"
+              class="shrink-0 rounded p-0.5 text-slate-400 opacity-70 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 group-hover:opacity-100"
+              @click.stop="emit('remove-source', src.id)"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Global AI Triage Button inside multi-file summary -->
+      <div
+        v-if="scanResult && scanResult.clusters.length > 0"
+        class="group/triage relative border-t border-slate-200 dark:border-slate-800 px-2 py-1.5"
+      >
+        <button
+          type="button"
+          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-50/90 dark:bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300 transition hover:border-sky-500/60 hover:bg-sky-100 dark:hover:bg-sky-500/25"
+          @click="emit('global-triage')"
+        >
+          <Loader2 v-if="triageAnalyzing" class="h-3.5 w-3.5 animate-spin" />
+          <Sparkles v-else class="h-3.5 w-3.5" />
+          <span>
+            {{
+              triageAnalyzing
+                ? "AI 全局研判生成中..."
+                : hasTriageReport
+                  ? "查看 AI 全局研判与故障简报"
+                  : (activeScope || "all") === "all"
+                    ? `AI 跨 ${logSources.length} 个文件全局研判（优先级 + 因果 + 简报）`
+                    : "AI 全局研判（优先级 + 因果 + 简报）"
+            }}
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Single-file Summary Card (unchanged sleek layout when <= 1 file) -->
+    <div
+      v-else-if="scanResult"
       class="mb-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 px-3 py-2 text-[11px]"
     >
       <div class="flex items-center justify-between text-slate-700 dark:text-slate-300">
@@ -320,9 +503,48 @@ function formatSize(bytes: number): string {
           {{ cluster.message || cluster.fingerprint }}
         </p>
 
-        <div class="mt-2 flex items-center gap-2 text-[10px] text-slate-500">
-          <Clock class="h-3 w-3" />
-          <span class="truncate">{{ cluster.lastSeen }}</span>
+        <div class="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-slate-500">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <Clock class="h-3 w-3 shrink-0" />
+            <span class="truncate">{{ cluster.lastSeen }}</span>
+          </div>
+          <span
+            v-if="
+              isMultiFile &&
+              (activeScope || 'all') === 'all' &&
+              cluster.fileSources &&
+              cluster.fileSources.length > 1
+            "
+            class="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300"
+            :title="cluster.fileSources.map((s) => `${s.fileName} (${s.count}次)`).join('\n')"
+          >
+            <span class="inline-flex -space-x-0.5">
+              <span
+                v-for="src in cluster.fileSources.slice(0, 4)"
+                :key="src.fileId"
+                class="inline-block h-1.5 w-1.5 rounded-full"
+                :class="fileDotClass(src.colorIndex)"
+              />
+            </span>
+            <span>跨 {{ cluster.fileSources.length }} 文件</span>
+          </span>
+          <span
+            v-else-if="
+              isMultiFile &&
+              (activeScope || 'all') === 'all' &&
+              cluster.fileSources &&
+              cluster.fileSources.length === 1
+            "
+            class="inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
+            :class="filePillClass(cluster.fileSources[0].colorIndex)"
+            :title="cluster.fileSources[0].fileName"
+          >
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full"
+              :class="fileDotClass(cluster.fileSources[0].colorIndex)"
+            />
+            <span class="truncate">{{ cluster.fileSources[0].fileName }}</span>
+          </span>
         </div>
       </div>
     </div>

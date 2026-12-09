@@ -31,6 +31,15 @@ export interface StackFrame {
   isBusiness: boolean;
 }
 
+export interface FileClusterSource {
+  fileId: string;
+  filePath: string | null;
+  fileName: string;
+  colorIndex: number;
+  count: number;
+  occurrenceLines: number[];
+}
+
 export interface ErrorCluster {
   id: string;
   fingerprint: string;
@@ -44,6 +53,22 @@ export interface ErrorCluster {
   frames: StackFrame[];
   rawSample: string;
   occurrenceLines?: number[];
+  fileSources?: FileClusterSource[];
+}
+
+export interface LogSourceEntry {
+  id: string;
+  kind: "file" | "paste";
+  filePath: string | null;
+  rawText: string | null;
+  fileName: string;
+  colorIndex: number;
+  scanResult: LogScanResult;
+}
+
+export interface FileLineTarget {
+  filePath: string;
+  lineNumbers: number[];
 }
 
 export interface LogScanResult {
@@ -168,6 +193,8 @@ export interface LogSearchMatch {
   lineNumber: number;
   content: string;
   ranges: HighlightSpan[];
+  filePath?: string | null;
+  fileName?: string | null;
 }
 
 export interface LogSearchResult {
@@ -212,6 +239,8 @@ export interface TraceTimelineSummary {
   firstTimestamp: string;
   lastTimestamp: string;
   firstErrorLine: number | null;
+  firstErrorFilePath?: string | null;
+  involvedFiles?: string[];
   sanitizedHits: number;
   truncated: boolean;
   timelinePreview: string;

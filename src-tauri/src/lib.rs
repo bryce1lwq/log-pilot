@@ -10,8 +10,9 @@ mod store;
 
 use models::{
     AiSearchFilterResult, AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster,
-    ExportLogResult, LlmModelsResult, LlmTestResult, LogContextResult, LogScanResult,
-    LogSearchResult, PreparedContext, ScanProgressEvent, StreamChunkEvent, TraceTimelineSummary,
+    ExportLogResult, FileLineTarget, LlmModelsResult, LlmTestResult, LogContextResult,
+    LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent, StreamChunkEvent,
+    TraceTimelineSummary,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -61,15 +62,47 @@ fn parse_pasted_log(
     log_parser::parse_raw_text(&raw_text, &package_prefix, max_clusters)
 }
 
+fn normalize_file_paths(
+    file_paths: Option<Vec<String>>,
+    file_path: Option<String>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = file_paths {
+        for p in paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(single) = file_path {
+            let trimmed = single.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 async fn load_log_lines_by_numbers(
     file_path: Option<String>,
+    file_targets: Option<Vec<FileLineTarget>>,
     raw_text: Option<String>,
     line_numbers: Vec<usize>,
     highlight_query: Option<String>,
     total_count: Option<usize>,
 ) -> Result<LogSearchResult, String> {
     tokio::task::spawn_blocking(move || {
+        if let Some(targets) = file_targets.filter(|t| !t.is_empty()) {
+            return log_searcher::load_lines_by_file_targets(
+                &targets,
+                highlight_query.as_deref(),
+                total_count,
+            );
+        }
         let in_path = file_path
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from);
@@ -88,16 +121,20 @@ async fn load_log_lines_by_numbers(
 #[tauri::command]
 async fn export_log_lines_by_numbers(
     file_path: Option<String>,
+    file_targets: Option<Vec<FileLineTarget>>,
     raw_text: Option<String>,
     line_numbers: Vec<usize>,
     context_radius: usize,
     output_path: String,
 ) -> Result<ExportLogResult, String> {
     tokio::task::spawn_blocking(move || {
+        let out_path = PathBuf::from(output_path);
+        if let Some(targets) = file_targets.filter(|t| !t.is_empty()) {
+            return log_searcher::export_lines_by_file_targets(&targets, context_radius, &out_path);
+        }
         let in_path = file_path
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from);
-        let out_path = PathBuf::from(output_path);
         log_searcher::export_lines_by_numbers(
             in_path.as_deref(),
             raw_text.as_deref(),
@@ -113,6 +150,7 @@ async fn export_log_lines_by_numbers(
 #[tauri::command]
 async fn export_filtered_log(
     file_path: Option<String>,
+    file_paths: Option<Vec<String>>,
     raw_text: Option<String>,
     query: String,
     case_sensitive: bool,
@@ -134,10 +172,18 @@ async fn export_filtered_log(
             time_end,
             max_results: 2000,
         };
-        let in_path = file_path
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from);
         let out_path = PathBuf::from(output_path);
+        let paths = normalize_file_paths(file_paths, file_path);
+        if paths.len() > 1 {
+            return log_searcher::export_filtered_logs_multi(
+                &paths,
+                &query,
+                &opts,
+                context_radius,
+                &out_path,
+            );
+        }
+        let in_path = paths.into_iter().next();
         log_searcher::export_filtered_log(
             in_path.as_deref(),
             raw_text.as_deref(),
@@ -204,6 +250,7 @@ async fn prepare_diagnosis_context(
 #[tauri::command]
 async fn search_log_keywords(
     file_path: Option<String>,
+    file_paths: Option<Vec<String>>,
     raw_text: Option<String>,
     query: String,
     case_sensitive: bool,
@@ -224,9 +271,9 @@ async fn search_log_keywords(
             time_end,
             max_results,
         };
-        if let Some(path_str) = file_path.filter(|p| !p.trim().is_empty()) {
-            let path = PathBuf::from(path_str);
-            log_searcher::search_log_file(&path, &query, &opts)
+        let paths = normalize_file_paths(file_paths, file_path);
+        if !paths.is_empty() {
+            log_searcher::search_log_files(&paths, &query, &opts)
         } else if let Some(text) = raw_text {
             log_searcher::search_raw_text(&text, &query, &opts)
         } else {
@@ -341,14 +388,13 @@ async fn start_diagnosis_followup(
 #[tauri::command]
 async fn prepare_trace_timeline(
     file_path: Option<String>,
+    file_paths: Option<Vec<String>>,
     raw_text: Option<String>,
     trace_id: String,
 ) -> Result<TraceTimelineSummary, String> {
     tokio::task::spawn_blocking(move || {
-        let in_path = file_path
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from);
-        log_searcher::extract_trace_timeline(in_path.as_deref(), raw_text.as_deref(), &trace_id)
+        let paths = normalize_file_paths(file_paths, file_path);
+        log_searcher::extract_trace_timeline_multi(&paths, raw_text.as_deref(), &trace_id)
     })
     .await
     .map_err(|e| format!("抽取 TraceId 链路失败: {e}"))?
@@ -377,17 +423,16 @@ async fn start_trace_ai_analysis(
 #[tauri::command]
 async fn generate_ai_search_filter(
     file_path: Option<String>,
+    file_paths: Option<Vec<String>>,
     raw_text: Option<String>,
     natural_query: String,
     top_exceptions: Vec<String>,
     config: AppConfig,
 ) -> Result<AiSearchFilterResult, String> {
     let grounding = tokio::task::spawn_blocking(move || {
-        let in_path = file_path
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from);
-        log_searcher::extract_search_grounding_meta(
-            in_path.as_deref(),
+        let paths = normalize_file_paths(file_paths, file_path);
+        log_searcher::extract_search_grounding_meta_multi(
+            &paths,
             raw_text.as_deref(),
             &top_exceptions,
         )

@@ -16,8 +16,10 @@ import {
   Sparkles,
   ChevronUp,
   ChevronDown,
+  ChevronRight,
   AlertCircle,
   FileSearch,
+  Files,
   ArrowUp,
   ArrowDown,
   Clock,
@@ -50,10 +52,18 @@ import type {
   AiSearchFilterResult,
   AppConfig,
   ErrorCluster,
+  FileLineTarget,
   HighlightSpan,
   LogContextResult,
+  LogSearchMatch,
   LogSearchResult,
+  LogSourceEntry,
 } from "../types";
+import {
+  extractFileBaseName,
+  fileDotClass,
+  filePillClass,
+} from "../utils/fileColors";
 
 interface TextSegment {
   text: string;
@@ -79,7 +89,23 @@ interface ClusterFocusState {
   locationLabel: string;
   totalCount: number;
   occurrenceLines: number[];
+  fileTargets: FileLineTarget[];
   highlightQuery: string;
+}
+
+interface BookmarkEntry {
+  fileKey: string;
+  filePath: string | null;
+  lineNumber: number;
+}
+
+interface MatchGroup {
+  key: string;
+  filePath: string | null;
+  fileName: string;
+  sourceId: string | null;
+  colorIndex: number;
+  items: Array<{ match: LogSearchMatch; flatIndex: number }>;
 }
 
 const HISTORY_STORAGE_KEY = "logpilot-search-history-v1";
@@ -193,11 +219,14 @@ const props = defineProps<{
   filePath: string | null;
   rawText: string | null;
   fileName: string | null;
+  logSources?: LogSourceEntry[];
+  activeScope?: string;
   config: AppConfig;
   clusters?: ErrorCluster[];
 }>();
 
 const emit = defineEmits<{
+  (e: "update:scope", scope: string): void;
   (
     e: "diagnose-snippet",
     payload: {
@@ -237,15 +266,19 @@ const selectedSelectionText = ref<string>("");
 const rangeStartLine = ref<number | null>(null);
 const rangeEndLine = ref<number | null>(null);
 
-// Bookmarked line numbers for comparison / quick jumping
-const bookmarkedLines = ref<number[]>([]);
+// Bookmarked entries (file + lineNumber) for cross-file comparison / quick jumping
+const bookmarkedEntries = ref<BookmarkEntry[]>([]);
 const activeBookmarkCursor = ref<number>(-1);
 
 const contextLoading = ref(false);
 const contextError = ref<string | null>(null);
 const contextResult = ref<LogContextResult | null>(null);
 const currentContextTarget = ref<number | null>(null);
+const activeContextFilePath = ref<string | null>(null);
+const activeContextRawText = ref<string | null>(null);
 const browseMode = ref(false);
+const browseFileId = ref<string>("");
+const collapsedGroups = ref<Set<string>>(new Set());
 const beforeLines = ref(30);
 const afterLines = ref(50);
 let contextRequestSeq = 0;
@@ -267,9 +300,129 @@ const aiFilterLoading = ref(false);
 const aiFilterError = ref<string | null>(null);
 const aiFilterResult = ref<AiSearchFilterResult | null>(null);
 
-const hasLogSource = computed(
-  () => Boolean(props.filePath?.trim()) || Boolean(props.rawText?.length)
+const allSources = computed<LogSourceEntry[]>(() => props.logSources ?? []);
+
+const isMultiFileLoaded = computed(() => allSources.value.length > 1);
+
+const scopedSources = computed<LogSourceEntry[]>(() => {
+  const list = allSources.value;
+  if (list.length === 0) return [];
+  const scope = props.activeScope || "all";
+  if (scope === "all") return list;
+  const found = list.find((s) => s.id === scope);
+  return found ? [found] : list;
+});
+
+const scopedFilePaths = computed<string[]>(() =>
+  scopedSources.value
+    .map((s) => s.filePath)
+    .filter((p): p is string => Boolean(p && p.trim()))
 );
+
+const hasLogSource = computed(
+  () =>
+    scopedSources.value.length > 0 ||
+    Boolean(props.filePath?.trim()) ||
+    Boolean(props.rawText?.length)
+);
+
+function findSourceByFilePath(path: string | null | undefined): LogSourceEntry | null {
+  if (!path) return null;
+  return allSources.value.find((s) => s.filePath === path) ?? null;
+}
+
+const activeContextFileName = computed<string>(() => {
+  if (activeContextFilePath.value) {
+    const src = findSourceByFilePath(activeContextFilePath.value);
+    return src?.fileName ?? extractFileBaseName(activeContextFilePath.value);
+  }
+  const pasteSrc = scopedSources.value.find(
+    (s) => s.kind === "paste" && s.rawText === activeContextRawText.value
+  );
+  if (pasteSrc) return pasteSrc.fileName;
+  return props.fileName || "粘贴日志文本";
+});
+
+const activeContextColorIndex = computed<number>(() => {
+  const src = findSourceByFilePath(activeContextFilePath.value);
+  if (src) return src.colorIndex;
+  const first = scopedSources.value[0];
+  return first?.colorIndex ?? 0;
+});
+
+const groupedMatches = computed<MatchGroup[]>(() => {
+  const res = searchResult.value;
+  if (!res || res.matches.length === 0) return [];
+
+  const groups: MatchGroup[] = [];
+  const byKey = new Map<string, MatchGroup>();
+
+  res.matches.forEach((m, flatIndex) => {
+    const key = m.filePath || "__single__";
+    let group = byKey.get(key);
+    if (!group) {
+      const src = findSourceByFilePath(m.filePath);
+      const fallbackSrc = !m.filePath ? scopedSources.value[0] : null;
+      const fname =
+        m.fileName ||
+        src?.fileName ||
+        (m.filePath ? extractFileBaseName(m.filePath) : fallbackSrc?.fileName || props.fileName || "当前日志");
+      group = {
+        key,
+        filePath: m.filePath ?? null,
+        fileName: fname,
+        sourceId: src?.id ?? fallbackSrc?.id ?? null,
+        colorIndex: src?.colorIndex ?? fallbackSrc?.colorIndex ?? groups.length,
+        items: [],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.items.push({ match: m, flatIndex });
+  });
+
+  return groups;
+});
+
+const showFileGroups = computed(
+  () =>
+    groupedMatches.value.length > 1 ||
+    (isMultiFileLoaded.value && (props.activeScope || "all") === "all")
+);
+
+const allGroupsCollapsed = computed(
+  () =>
+    groupedMatches.value.length > 0 &&
+    groupedMatches.value.every((g) => collapsedGroups.value.has(g.key))
+);
+
+function toggleGroupCollapse(key: string) {
+  const next = new Set(collapsedGroups.value);
+  if (next.has(key)) {
+    next.delete(key);
+  } else {
+    next.add(key);
+  }
+  collapsedGroups.value = next;
+}
+
+function toggleAllGroupsCollapse() {
+  if (allGroupsCollapsed.value) {
+    collapsedGroups.value = new Set();
+  } else {
+    collapsedGroups.value = new Set(groupedMatches.value.map((g) => g.key));
+  }
+}
+
+function handleScopeDropdownChange(e: Event) {
+  const value = (e.target as HTMLSelectElement).value;
+  emit("update:scope", value);
+}
+
+function handleBrowseFileDropdownChange(e: Event) {
+  const id = (e.target as HTMLSelectElement).value;
+  void loadFullLogFromStart(id);
+}
 
 const isOnlineAiConfigured = computed(() => {
   if (props.config?.apiKey?.trim()) return true;
@@ -315,10 +468,24 @@ const selectedRangeLines = computed(() => {
 });
 
 const sortedBookmarks = computed(() =>
-  [...bookmarkedLines.value].sort((a, b) => a - b)
+  [...bookmarkedEntries.value].sort((a, b) => {
+    if (a.fileKey !== b.fileKey) return a.fileKey.localeCompare(b.fileKey);
+    return a.lineNumber - b.lineNumber;
+  })
 );
 
-const bookmarkSet = computed(() => new Set(bookmarkedLines.value));
+const currentContextFileKey = computed(
+  () => activeContextFilePath.value || "__raw__"
+);
+
+const bookmarkSet = computed(
+  () =>
+    new Set(
+      bookmarkedEntries.value
+        .filter((b) => b.fileKey === currentContextFileKey.value)
+        .map((b) => b.lineNumber)
+    )
+);
 
 const showUpperMatchList = computed(
   () => Boolean(searchResult.value && searchResult.value.matches.length > 0)
@@ -536,8 +703,9 @@ async function handleGenerateAiFilter() {
 
   try {
     const res = await generateAiSearchFilter({
-      filePath: props.filePath,
-      rawText: props.rawText,
+      filePath: scopedFilePaths.value.length === 1 ? scopedFilePaths.value[0] : props.filePath,
+      filePaths: scopedFilePaths.value.length > 0 ? scopedFilePaths.value : null,
+      rawText: scopedFilePaths.value.length === 0 ? props.rawText : null,
       naturalQuery: prompt,
       topExceptions: topExceptionNames.value,
       config: props.config,
@@ -615,8 +783,9 @@ function clearSearchResults() {
   clearRangeSelection();
   aiFilterResult.value = null;
   aiFilterError.value = null;
-  bookmarkedLines.value = [];
+  bookmarkedEntries.value = [];
   activeBookmarkCursor.value = -1;
+  collapsedGroups.value = new Set();
   contextError.value = null;
   if (hasLogSource.value) {
     void loadFullLogFromStart();
@@ -626,8 +795,25 @@ function clearSearchResults() {
   }
 }
 
-async function loadFullLogFromStart() {
+async function loadFullLogFromStart(preferredSourceId?: string) {
   if (!hasLogSource.value) return;
+  const sources = scopedSources.value;
+  let targetSource: LogSourceEntry | null = null;
+  if (sources.length > 0) {
+    targetSource =
+      (preferredSourceId
+        ? sources.find((s) => s.id === preferredSourceId)
+        : null) ??
+      sources.find((s) => s.id === browseFileId.value) ??
+      sources[0];
+    browseFileId.value = targetSource.id;
+    activeContextFilePath.value = targetSource.filePath;
+    activeContextRawText.value = targetSource.rawText;
+  } else {
+    activeContextFilePath.value = props.filePath;
+    activeContextRawText.value = props.rawText;
+  }
+
   browseMode.value = true;
   activeClusterFocus.value = null;
   searchResult.value = null;
@@ -659,7 +845,16 @@ async function inspectCluster(cluster: ErrorCluster) {
   const locationLabel = cluster.businessFrame
     ? `${cluster.businessFrame.fileName}:${cluster.businessFrame.lineNumber ?? "?"}`
     : "";
-  const occurrenceLines = cluster.occurrenceLines ?? [];
+  const fileTargets: FileLineTarget[] = (cluster.fileSources ?? [])
+    .filter((s) => Boolean(s.filePath) && s.occurrenceLines.length > 0)
+    .map((s) => ({
+      filePath: s.filePath!,
+      lineNumbers: s.occurrenceLines,
+    }));
+  const occurrenceLines =
+    fileTargets.length > 0
+      ? fileTargets.flatMap((t) => t.lineNumbers)
+      : cluster.occurrenceLines ?? [];
 
   // Option A: keep search box empty, show dedicated cluster focus banner, highlight exception name
   query.value = "";
@@ -674,9 +869,10 @@ async function inspectCluster(cluster: ErrorCluster) {
   searchError.value = null;
   contextError.value = null;
   selectedSelectionText.value = "";
+  collapsedGroups.value = new Set();
   clearRangeSelection();
 
-  if (occurrenceLines.length === 0) {
+  if (occurrenceLines.length === 0 && fileTargets.length === 0) {
     activeClusterFocus.value = null;
     if (highlightQuery) {
       query.value = highlightQuery;
@@ -694,6 +890,7 @@ async function inspectCluster(cluster: ErrorCluster) {
     locationLabel,
     totalCount: cluster.count,
     occurrenceLines,
+    fileTargets,
     highlightQuery,
   };
   browseMode.value = false;
@@ -701,9 +898,10 @@ async function inspectCluster(cluster: ErrorCluster) {
   searching.value = true;
   try {
     const res = await loadLogLinesByNumbers({
-      filePath: props.filePath,
-      rawText: props.rawText,
-      lineNumbers: occurrenceLines,
+      filePath: fileTargets.length === 0 ? props.filePath : null,
+      fileTargets: fileTargets.length > 0 ? fileTargets : null,
+      rawText: fileTargets.length === 0 ? props.rawText : null,
+      lineNumbers: fileTargets.length === 0 ? occurrenceLines : [],
       highlightQuery: highlightQuery || null,
       totalCount: cluster.count,
     });
@@ -794,12 +992,20 @@ function isLineInSelectedRange(lineNumber: number): boolean {
 }
 
 function toggleBookmark(lineNumber: number) {
+  const fileKey = currentContextFileKey.value;
   if (bookmarkSet.value.has(lineNumber)) {
-    bookmarkedLines.value = bookmarkedLines.value.filter(
-      (ln) => ln !== lineNumber
+    bookmarkedEntries.value = bookmarkedEntries.value.filter(
+      (b) => !(b.fileKey === fileKey && b.lineNumber === lineNumber)
     );
   } else {
-    bookmarkedLines.value = [...bookmarkedLines.value, lineNumber];
+    bookmarkedEntries.value = [
+      ...bookmarkedEntries.value,
+      {
+        fileKey,
+        filePath: activeContextFilePath.value,
+        lineNumber,
+      },
+    ];
   }
 }
 
@@ -812,11 +1018,11 @@ async function jumpToBookmark(delta: number) {
       : (activeBookmarkCursor.value + delta + list.length) % list.length;
   activeBookmarkCursor.value = nextIdx;
   const target = list[nextIdx];
-  await jumpToLineNumber(target);
+  await jumpToLineNumber(target.lineNumber, target.filePath);
 }
 
 function clearBookmarks() {
-  bookmarkedLines.value = [];
+  bookmarkedEntries.value = [];
   activeBookmarkCursor.value = -1;
 }
 
@@ -831,10 +1037,21 @@ async function handleGoToLine() {
     return;
   }
   searchError.value = null;
-  await jumpToLineNumber(parsed);
+  await jumpToLineNumber(parsed, activeContextFilePath.value);
 }
 
-async function jumpToLineNumber(targetLine: number) {
+async function jumpToLineNumber(
+  targetLine: number,
+  targetFilePath?: string | null
+) {
+  if (targetFilePath) {
+    activeContextFilePath.value = targetFilePath;
+    activeContextRawText.value = null;
+  } else if (!activeContextFilePath.value && !activeContextRawText.value) {
+    const first = scopedSources.value[0];
+    activeContextFilePath.value = first?.filePath ?? props.filePath;
+    activeContextRawText.value = first?.rawText ?? props.rawText;
+  }
   browseMode.value = false;
   currentContextTarget.value = targetLine;
   inspectedLineNumber.value = targetLine;
@@ -845,26 +1062,57 @@ async function jumpToLineNumber(targetLine: number) {
 }
 
 watch(
-  () => [props.filePath, props.rawText],
+  () => [
+    props.activeScope ?? "all",
+    scopedSources.value.map((s) => s.id).join("|"),
+    props.filePath,
+    props.rawText,
+  ],
   () => {
     contextRequestSeq += 1;
+    selectedSelectionText.value = "";
+    clearRangeSelection();
+    collapsedGroups.value = new Set();
+    contextError.value = null;
+
+    if (!hasLogSource.value) {
+      activeClusterFocus.value = null;
+      searchResult.value = null;
+      searchError.value = null;
+      selectedMatchIdx.value = -1;
+      inspectedLineNumber.value = null;
+      currentContextTarget.value = null;
+      activeContextFilePath.value = null;
+      activeContextRawText.value = null;
+      clearBookmarks();
+      aiFilterResult.value = null;
+      aiFilterError.value = null;
+      contextResult.value = null;
+      browseMode.value = false;
+      return;
+    }
+
+    // If user already has an active search query/filters (not browsing or cluster focusing), re-run search in the new scope!
+    if (
+      !browseMode.value &&
+      !activeClusterFocus.value &&
+      searchResult.value &&
+      (query.value.trim() || hasActiveFilters.value)
+    ) {
+      void handleSearch();
+      return;
+    }
+
     activeClusterFocus.value = null;
     searchResult.value = null;
     searchError.value = null;
     selectedMatchIdx.value = -1;
     inspectedLineNumber.value = null;
     currentContextTarget.value = null;
-    selectedSelectionText.value = "";
-    clearRangeSelection();
-    clearBookmarks();
     aiFilterResult.value = null;
     aiFilterError.value = null;
     contextResult.value = null;
-    contextError.value = null;
-    browseMode.value = false;
-    if (hasLogSource.value) {
-      void loadFullLogFromStart();
-    }
+    void loadFullLogFromStart();
   },
   { immediate: true }
 );
@@ -924,16 +1172,24 @@ async function handleSearch() {
   searchError.value = null;
   contextError.value = null;
   selectedSelectionText.value = "";
+  collapsedGroups.value = new Set();
   clearRangeSelection();
 
   try {
+    const filePaths = scopedFilePaths.value;
+    const pasteSrc =
+      filePaths.length === 0
+        ? scopedSources.value.find((s) => s.kind === "paste" && s.rawText)
+        : null;
     const res = await searchLogKeywords({
-      filePath: props.filePath,
-      rawText: props.rawText,
+      filePath: filePaths.length === 1 ? filePaths[0] : null,
+      filePaths: filePaths.length > 0 ? filePaths : null,
+      rawText:
+        filePaths.length === 0 ? pasteSrc?.rawText ?? props.rawText : null,
       query: q,
       caseSensitive: caseSensitive.value,
       useRegex: useRegex.value,
-      maxResults: 500,
+      maxResults: filePaths.length > 1 ? 1000 : 500,
       level: levelFilter.value || null,
       excludeQuery: excludeQuery.value.trim() || null,
       timeStart: timeStart.value.trim() || null,
@@ -1028,7 +1284,22 @@ async function selectMatch(idx: number) {
   if (idx < 0 || idx >= searchResult.value.matches.length) return;
   browseMode.value = false;
   selectedMatchIdx.value = idx;
-  const targetLine = searchResult.value.matches[idx].lineNumber;
+  const match = searchResult.value.matches[idx];
+  const groupKey = match.filePath || "__single__";
+  if (collapsedGroups.value.has(groupKey)) {
+    const next = new Set(collapsedGroups.value);
+    next.delete(groupKey);
+    collapsedGroups.value = next;
+  }
+  if (match.filePath) {
+    activeContextFilePath.value = match.filePath;
+    activeContextRawText.value = null;
+  } else {
+    const first = scopedSources.value[0];
+    activeContextFilePath.value = first?.filePath ?? props.filePath;
+    activeContextRawText.value = first?.rawText ?? props.rawText;
+  }
+  const targetLine = match.lineNumber;
   currentContextTarget.value = targetLine;
   inspectedLineNumber.value = targetLine;
   selectedSelectionText.value = "";
@@ -1085,9 +1356,13 @@ async function loadContext(targetLine: number, scrollToTarget: boolean) {
   const clusterFocus = activeClusterFocus.value;
   const inBrowseMode = browseMode.value;
   try {
+    const targetFilePath = activeContextFilePath.value ?? props.filePath;
+    const targetRawText = targetFilePath
+      ? null
+      : activeContextRawText.value ?? props.rawText;
     const res = await readLogContext({
-      filePath: props.filePath,
-      rawText: props.rawText,
+      filePath: targetFilePath,
+      rawText: targetRawText,
       targetLine,
       beforeLines: beforeLines.value,
       afterLines: afterLines.value,
@@ -1226,18 +1501,31 @@ async function handleExportMatches() {
 
   exporting.value = true;
   try {
+    const filePaths = scopedFilePaths.value;
     const res =
-      clusterFocus && clusterFocus.occurrenceLines.length > 0
+      clusterFocus &&
+      (clusterFocus.fileTargets.length > 0 ||
+        clusterFocus.occurrenceLines.length > 0)
         ? await exportLogLinesByNumbers({
-            filePath: props.filePath,
-            rawText: props.rawText,
-            lineNumbers: clusterFocus.occurrenceLines,
+            filePath:
+              clusterFocus.fileTargets.length === 0 ? props.filePath : null,
+            fileTargets:
+              clusterFocus.fileTargets.length > 0
+                ? clusterFocus.fileTargets
+                : null,
+            rawText:
+              clusterFocus.fileTargets.length === 0 ? props.rawText : null,
+            lineNumbers:
+              clusterFocus.fileTargets.length === 0
+                ? clusterFocus.occurrenceLines
+                : [],
             contextRadius: 5,
             outputPath,
           })
         : await exportFilteredLog({
-            filePath: props.filePath,
-            rawText: props.rawText,
+            filePath: filePaths.length === 1 ? filePaths[0] : null,
+            filePaths: filePaths.length > 0 ? filePaths : null,
+            rawText: filePaths.length === 0 ? props.rawText : null,
             query: searchResult.value.query,
             caseSensitive: caseSensitive.value,
             useRegex: useRegex.value,
@@ -1736,6 +2024,35 @@ onBeforeUnmount(() => {
           <RotateCcw class="h-3 w-3" />
           重置筛选
         </button>
+
+        <!-- Multi-File Search Scope Switcher -->
+        <div
+          v-if="isMultiFileLoaded"
+          class="ml-auto flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2 py-1"
+        >
+          <Files class="h-3 w-3 shrink-0 text-sky-500" />
+          <select
+            :value="activeScope || 'all'"
+            title="切换检索与聚类作用域"
+            class="max-w-[220px] truncate bg-transparent font-mono text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
+            @change="handleScopeDropdownChange"
+          >
+            <option
+              value="all"
+              class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+            >
+              全部文件 ({{ allSources.length }}) · 按文件分组
+            </option>
+            <option
+              v-for="src in allSources"
+              :key="src.id"
+              :value="src.id"
+              class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+            >
+              {{ src.fileName }}
+            </option>
+          </select>
+        </div>
       </div>
 
       <!-- Row 3: Search History Pills -->
@@ -1898,13 +2215,18 @@ onBeforeUnmount(() => {
           <span v-else-if="searchResult">
             在
             <span class="font-mono text-slate-700 dark:text-slate-200">{{
-              fileName || "当前日志"
+              scopedSources.length > 1
+                ? `${scopedSources.length} 个文件`
+                : fileName || "当前日志"
             }}</span>
             中共命中
             <strong class="text-amber-600 dark:text-amber-300">{{
               searchResult.totalMatches
             }}</strong>
-            处（{{ searchResult.matchedLines }} 行）·
+            处（{{ searchResult.matchedLines }} 行<template
+              v-if="groupedMatches.length > 1"
+            >，分布在 {{ groupedMatches.length }} 个文件 · 按文件顺序分组</template
+            >）·
             <span class="font-mono">{{ searchResult.elapsedMs }} ms</span>
             <span
               v-if="searchResult.truncated"
@@ -1916,7 +2238,7 @@ onBeforeUnmount(() => {
           <span v-else-if="contextResult && browseMode">
             正在浏览
             <span class="font-mono text-slate-700 dark:text-slate-200">{{
-              fileName || "粘贴日志文本"
+              activeContextFileName
             }}</span>
             全文 · 已加载
             <span class="font-mono text-slate-700 dark:text-slate-200"
@@ -1961,9 +2283,22 @@ onBeforeUnmount(() => {
           class="flex items-center gap-1.5"
         >
           <button
+            v-if="showFileGroups"
+            type="button"
+            class="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+            @click="toggleAllGroupsCollapse"
+          >
+            {{ allGroupsCollapsed ? "展开全部分组" : "折叠全部分组" }}
+          </button>
+
+          <button
             type="button"
             :disabled="exporting"
-            title="导出全部命中行（含前后各 5 行上下文）为精简 .log 文件"
+            :title="
+              groupedMatches.length > 1
+                ? '按文件分节导出全部命中行（含前后各 5 行上下文）为精简 .log 文件'
+                : '导出全部命中行（含前后各 5 行上下文）为精简 .log 文件'
+            "
             class="flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50"
             @click="handleExportMatches"
           >
@@ -2034,7 +2369,7 @@ onBeforeUnmount(() => {
       class="flex flex-1 flex-col overflow-hidden"
       :class="draggingSplit ? 'select-none' : ''"
     >
-      <!-- Upper Pane: Matched Lines List (shown when search has matches) -->
+      <!-- Upper Pane: Matched Lines List (grouped by file order in multi-file mode) -->
       <template v-if="showUpperMatchList && searchResult">
         <div
           ref="matchListRef"
@@ -2043,10 +2378,105 @@ onBeforeUnmount(() => {
           class="shrink-0 overflow-auto bg-white dark:bg-slate-950 focus:outline-none"
           @keydown="handleListKeydown"
         >
-          <div class="min-w-max divide-y divide-slate-100 dark:divide-slate-900">
+          <!-- Grouped by File Order -->
+          <div v-if="showFileGroups" class="min-w-max divide-y divide-slate-200 dark:divide-slate-800">
+            <div v-for="group in groupedMatches" :key="group.key">
+              <!-- Sticky File Group Header -->
+              <div
+                class="sticky left-0 top-0 z-20 flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 bg-slate-100/95 dark:bg-slate-900/95 px-3 py-1.5 text-[11px] backdrop-blur-sm"
+              >
+                <button
+                  type="button"
+                  class="flex min-w-0 items-center gap-2 text-left"
+                  @click="toggleGroupCollapse(group.key)"
+                >
+                  <ChevronRight
+                    v-if="collapsedGroups.has(group.key)"
+                    class="h-3.5 w-3.5 shrink-0 text-slate-400"
+                  />
+                  <ChevronDown
+                    v-else
+                    class="h-3.5 w-3.5 shrink-0 text-slate-400"
+                  />
+                  <span
+                    class="h-2 w-2 shrink-0 rounded-full"
+                    :class="fileDotClass(group.colorIndex)"
+                  />
+                  <span
+                    class="max-w-[420px] truncate font-mono font-semibold text-slate-800 dark:text-slate-100"
+                    :title="group.filePath || group.fileName"
+                  >
+                    {{ group.fileName }}
+                  </span>
+                  <span
+                    class="shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium"
+                    :class="filePillClass(group.colorIndex)"
+                  >
+                    命中 {{ group.items.length }} 行
+                  </span>
+                </button>
+                <button
+                  v-if="group.sourceId && (activeScope || 'all') === 'all' && isMultiFileLoaded"
+                  type="button"
+                  class="shrink-0 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                  @click="emit('update:scope', group.sourceId)"
+                >
+                  仅看此文件
+                </button>
+              </div>
+
+              <!-- Group Matched Rows -->
+              <div
+                v-if="!collapsedGroups.has(group.key)"
+                class="divide-y divide-slate-100 dark:divide-slate-900"
+              >
+                <div
+                  v-for="{ match: item, flatIndex: idx } in group.items"
+                  :key="`${group.key}-${item.lineNumber}-${idx}`"
+                  :data-match-idx="idx"
+                  role="button"
+                  class="group/row flex cursor-pointer items-baseline px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
+                  :class="
+                    idx === selectedMatchIdx
+                      ? 'bg-sky-100/90 text-slate-950 dark:bg-sky-500/20 dark:text-slate-100'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-900'
+                  "
+                  @click="selectMatch(idx)"
+                >
+                  <span
+                    class="sticky left-0 z-10 -ml-3 w-[100px] shrink-0 select-none pl-3 pr-2 text-right font-semibold transition-colors"
+                    :class="
+                      idx === selectedMatchIdx
+                        ? 'bg-sky-100 text-sky-700 dark:bg-[#07263f] dark:text-sky-300'
+                        : 'bg-white text-slate-400 group-hover/row:bg-slate-100 dark:bg-slate-950 dark:text-slate-500 dark:group-hover/row:bg-slate-900'
+                    "
+                  >
+                    Line {{ item.lineNumber }}:
+                  </span>
+                  <span>
+                    <template
+                      v-for="(seg, sIdx) in buildSegments(item.content, item.ranges)"
+                      :key="sIdx"
+                    >
+                      <mark
+                        v-if="seg.highlight"
+                        class="rounded-sm px-0.5 font-medium"
+                        :class="highlightClass(seg.colorIndex)"
+                        >{{ seg.text }}</mark
+                      >
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Flat List (Single File) -->
+          <div v-else class="min-w-max divide-y divide-slate-100 dark:divide-slate-900">
             <div
               v-for="(item, idx) in searchResult.matches"
-              :key="item.lineNumber"
+              :key="`${item.filePath || 'single'}-${item.lineNumber}-${idx}`"
               :data-match-idx="idx"
               role="button"
               class="group/row flex cursor-pointer items-baseline px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
@@ -2104,6 +2534,38 @@ onBeforeUnmount(() => {
           class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2 text-[11px]"
         >
           <div class="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <!-- Active Context File Badge (Multi-File Mode) -->
+            <span
+              v-if="isMultiFileLoaded && contextResult"
+              class="inline-flex max-w-[240px] items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium"
+              :class="filePillClass(activeContextColorIndex)"
+              :title="activeContextFilePath || activeContextFileName"
+            >
+              <span
+                class="h-2 w-2 shrink-0 rounded-full"
+                :class="fileDotClass(activeContextColorIndex)"
+              />
+              <span class="truncate">{{ activeContextFileName }}</span>
+            </span>
+
+            <!-- Browse Mode File Switcher (when in "all" scope with multiple files) -->
+            <select
+              v-if="browseMode && scopedSources.length > 1"
+              :value="browseFileId"
+              title="切换当前全文浏览的日志文件"
+              class="max-w-[200px] truncate rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-0.5 font-mono text-[10.5px] text-slate-700 dark:text-slate-200 focus:border-sky-500 focus:outline-none cursor-pointer"
+              @change="handleBrowseFileDropdownChange"
+            >
+              <option
+                v-for="src in scopedSources"
+                :key="src.id"
+                :value="src.id"
+                class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+              >
+                浏览：{{ src.fileName }}
+              </option>
+            </select>
+
             <span v-if="contextResult" class="font-mono">
               <span
                 v-if="browseMode"

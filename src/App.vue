@@ -35,7 +35,7 @@ import {
   listLlmModels,
   loadConfig,
   parsePastedLog,
-  pickLogFile,
+  pickLogFiles,
   prepareDiagnosisContext,
   prepareTraceTimeline,
   saveCase,
@@ -52,13 +52,16 @@ import {
   isLocalBaseUrl,
 } from "./constants/models";
 import { applyTheme, getInitialTheme, normalizeTheme } from "./utils/theme";
+import { extractFileBaseName } from "./utils/fileColors";
 import type {
   AppConfig,
   ChatMessage,
   DiagnosisCase,
   DiagnosisFollowupTurn,
   ErrorCluster,
+  FileClusterSource,
   LogScanResult,
+  LogSourceEntry,
   PreparedContext,
   ProjectProfile,
   ScanProgressEvent,
@@ -233,14 +236,135 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 }
 
 const workspaceMode = ref<"diagnosis" | "search">("diagnosis");
-const currentLogFilePath = ref<string | null>(null);
-const currentRawLogText = ref<string | null>(null);
+const logSources = ref<LogSourceEntry[]>([]);
+const activeScope = ref<string>("all");
 const logSearchPanelRef = ref<InstanceType<typeof LogSearchPanel> | null>(null);
+let nextSourceSeq = 0;
 
 const dragging = ref(false);
 const scanning = ref(false);
+const scanningLabel = ref<string | null>(null);
 const scanProgress = ref<ScanProgressEvent | null>(null);
-const scanResult = ref<LogScanResult | null>(null);
+
+const TS_PREFIX_RE = /^\d{4}-\d{2}-\d{2}/;
+
+function pickEarlierTimestamp(a: string, b: string): string {
+  const av = TS_PREFIX_RE.test(a);
+  const bv = TS_PREFIX_RE.test(b);
+  if (av && bv) return a <= b ? a : b;
+  return av ? a : b;
+}
+
+function pickLaterTimestamp(a: string, b: string): string {
+  const av = TS_PREFIX_RE.test(a);
+  const bv = TS_PREFIX_RE.test(b);
+  if (av && bv) return a >= b ? a : b;
+  return av ? a : b;
+}
+
+function normalizePathKey(path: string): string {
+  const trimmed = path.trim().replace(/\\/g, "/");
+  return isWindows ? trimmed.toLowerCase() : trimmed;
+}
+
+const scopedLogSources = computed<LogSourceEntry[]>(() => {
+  if (logSources.value.length === 0) return [];
+  if (activeScope.value === "all") return logSources.value;
+  const found = logSources.value.find((s) => s.id === activeScope.value);
+  return found ? [found] : logSources.value;
+});
+
+const scanResult = computed<LogScanResult | null>(() => {
+  const sources = scopedLogSources.value;
+  if (sources.length === 0) return null;
+
+  if (sources.length === 1) {
+    const src = sources[0];
+    return {
+      ...src.scanResult,
+      clusters: src.scanResult.clusters.map((c) => ({
+        ...c,
+        fileSources: [
+          {
+            fileId: src.id,
+            filePath: src.filePath,
+            fileName: src.fileName,
+            colorIndex: src.colorIndex,
+            count: c.count,
+            occurrenceLines: c.occurrenceLines ?? [],
+          },
+        ],
+      })),
+    };
+  }
+
+  let fileSizeBytes = 0;
+  let totalLines = 0;
+  let elapsedMs = 0;
+  let totalErrorEvents = 0;
+  const mergedMap = new Map<string, ErrorCluster>();
+
+  for (const src of sources) {
+    fileSizeBytes += src.scanResult.fileSizeBytes;
+    totalLines += src.scanResult.totalLines;
+    elapsedMs += src.scanResult.elapsedMs;
+    totalErrorEvents += src.scanResult.totalErrorEvents;
+
+    for (const c of src.scanResult.clusters) {
+      const fileSource: FileClusterSource = {
+        fileId: src.id,
+        filePath: src.filePath,
+        fileName: src.fileName,
+        colorIndex: src.colorIndex,
+        count: c.count,
+        occurrenceLines: c.occurrenceLines ?? [],
+      };
+      const existing = mergedMap.get(c.fingerprint);
+      if (!existing) {
+        mergedMap.set(c.fingerprint, {
+          ...c,
+          occurrenceLines: [...(c.occurrenceLines ?? [])],
+          fileSources: [fileSource],
+        });
+      } else {
+        existing.count += c.count;
+        existing.firstSeen = pickEarlierTimestamp(existing.firstSeen, c.firstSeen);
+        existing.lastSeen = pickLaterTimestamp(existing.lastSeen, c.lastSeen);
+        if (!existing.sampleTraceId && c.sampleTraceId) {
+          existing.sampleTraceId = c.sampleTraceId;
+        }
+        if (!existing.businessFrame && c.businessFrame) {
+          existing.businessFrame = c.businessFrame;
+        }
+        existing.fileSources = [...(existing.fileSources ?? []), fileSource];
+      }
+    }
+  }
+
+  const mergedClusters = Array.from(mergedMap.values()).sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    return b.lastSeen.localeCompare(a.lastSeen);
+  });
+
+  return {
+    fileName: `全部文件 (${sources.length})`,
+    fileSizeBytes,
+    totalLines,
+    elapsedMs,
+    totalErrorEvents,
+    clusters: mergedClusters,
+  };
+});
+
+const currentLogFilePath = computed<string | null>(() => {
+  const firstFile = scopedLogSources.value.find((s) => s.filePath);
+  return firstFile?.filePath ?? null;
+});
+
+const currentRawLogText = computed<string | null>(() => {
+  const pasteSrc = scopedLogSources.value.find((s) => s.kind === "paste" && s.rawText);
+  return pasteSrc?.rawText ?? null;
+});
 
 const selectedCluster = ref<ErrorCluster | null>(null);
 const preparedContext = ref<PreparedContext | null>(null);
@@ -380,7 +504,7 @@ onMounted(async () => {
         dragging.value = false;
         const paths = event.payload.paths;
         if (paths && paths.length > 0) {
-          handleScanFile(paths[0]);
+          void handleAppendLogFiles(paths);
         }
       } else {
         dragging.value = false;
@@ -443,15 +567,176 @@ async function handleSaveConfig(next: AppConfig) {
 }
 
 async function handlePickFile() {
-  const path = await pickLogFile();
-  if (path) {
-    await handleScanFile(path);
+  const paths = await pickLogFiles();
+  if (paths.length > 0) {
+    await handleAppendLogFiles(paths);
   }
 }
 
-async function handleScanFile(filePath: string) {
+async function handleAppendLogFiles(rawPaths: string[]) {
+  const existingKeys = new Set(
+    logSources.value
+      .filter((s) => s.filePath)
+      .map((s) => normalizePathKey(s.filePath!))
+  );
+  const batchSeen = new Set<string>();
+  const uniquePaths: string[] = [];
+  let skippedDup = 0;
+
+  for (const raw of rawPaths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = normalizePathKey(trimmed);
+    if (existingKeys.has(key) || batchSeen.has(key)) {
+      skippedDup += 1;
+      continue;
+    }
+    batchSeen.add(key);
+    uniquePaths.push(trimmed);
+  }
+
+  if (uniquePaths.length === 0) {
+    if (skippedDup > 0) {
+      showToast("所选日志文件已在当前列表中（已自动去重）");
+    }
+    return;
+  }
+
+  const hadFilesBefore = logSources.value.length > 0;
   scanning.value = true;
   scanProgress.value = null;
+  triageMarkdown.value = "";
+  triageError.value = null;
+  triageAnalyzing.value = false;
+
+  const addedEntries: LogSourceEntry[] = [];
+  const failedNames: string[] = [];
+
+  try {
+    for (let i = 0; i < uniquePaths.length; i++) {
+      const filePath = uniquePaths[i];
+      const baseName = extractFileBaseName(filePath);
+      scanningLabel.value =
+        uniquePaths.length > 1
+          ? `正在流式解析 (${i + 1}/${uniquePaths.length})：${baseName}`
+          : `正在流式解析：${baseName}`;
+      scanProgress.value = null;
+      try {
+        const res = await scanLogFile(
+          filePath,
+          effectivePackagePrefix.value,
+          config.value.maxClusters,
+          (evt) => {
+            scanProgress.value = evt;
+          }
+        );
+        const seq = nextSourceSeq++;
+        addedEntries.push({
+          id: `file_${Date.now()}_${seq}`,
+          kind: "file",
+          filePath,
+          rawText: null,
+          fileName: res.fileName || baseName,
+          colorIndex: seq,
+          scanResult: res,
+        });
+      } catch (err) {
+        console.error(`scan failed for ${filePath}:`, err);
+        failedNames.push(`${baseName}（${String(err)}）`);
+      }
+    }
+
+    if (addedEntries.length > 0) {
+      logSources.value = [...logSources.value, ...addedEntries];
+      activeScope.value = "all";
+
+      const merged = scanResult.value;
+      if ((!hadFilesBefore || !selectedCluster.value) && merged && merged.clusters.length > 0) {
+        if (workspaceMode.value === "diagnosis") {
+          await prepareClusterSelection(merged.clusters[0]);
+        } else {
+          selectedCluster.value = merged.clusters[0];
+        }
+      }
+
+      if (hadFilesBefore) {
+        const dupHint = skippedDup > 0 ? `，已跳过 ${skippedDup} 个重复文件` : "";
+        showToast(
+          `已追加 ${addedEntries.length} 个日志文件（当前共 ${logSources.value.length} 个${dupHint}）`
+        );
+      } else if (addedEntries.length > 1) {
+        showToast(`已导入 ${addedEntries.length} 个日志文件，已自动合并异常聚类`);
+      }
+    }
+
+    if (failedNames.length > 0) {
+      showToast(`部分日志解析失败：${failedNames[0]}`);
+    }
+  } finally {
+    scanning.value = false;
+    scanningLabel.value = null;
+    scanProgress.value = null;
+  }
+}
+
+function handleSelectScope(scope: string) {
+  if (scope === activeScope.value) return;
+  activeScope.value = scope;
+  triageMarkdown.value = "";
+  triageError.value = null;
+  const merged = scanResult.value;
+  if (!merged || merged.clusters.length === 0) {
+    selectedCluster.value = null;
+    preparedContext.value = null;
+    return;
+  }
+  const stillExists =
+    selectedCluster.value &&
+    merged.clusters.find((c) => c.fingerprint === selectedCluster.value!.fingerprint);
+  if (stillExists) {
+    selectedCluster.value = stillExists;
+  } else if (workspaceMode.value === "diagnosis") {
+    void prepareClusterSelection(merged.clusters[0]);
+  } else {
+    selectedCluster.value = merged.clusters[0];
+  }
+}
+
+function handleRemoveLogSource(sourceId: string) {
+  const target = logSources.value.find((s) => s.id === sourceId);
+  logSources.value = logSources.value.filter((s) => s.id !== sourceId);
+  if (activeScope.value === sourceId) {
+    activeScope.value = "all";
+  }
+  triageMarkdown.value = "";
+  triageError.value = null;
+  if (logSources.value.length === 0) {
+    selectedCluster.value = null;
+    preparedContext.value = null;
+    markdownReport.value = "";
+    sqlGuard.value = null;
+    followupTurns.value = [];
+  } else if (scanResult.value && scanResult.value.clusters.length > 0) {
+    const stillExists =
+      selectedCluster.value &&
+      scanResult.value.clusters.find(
+        (c) => c.fingerprint === selectedCluster.value!.fingerprint
+      );
+    if (!stillExists) {
+      selectedCluster.value = scanResult.value.clusters[0];
+      if (workspaceMode.value === "diagnosis") {
+        void prepareClusterSelection(scanResult.value.clusters[0]);
+      }
+    }
+  }
+  if (target) {
+    showToast(`已移除 ${target.fileName}`);
+  }
+}
+
+function handleClearAllLogSources() {
+  logSources.value = [];
+  activeScope.value = "all";
   selectedCluster.value = null;
   preparedContext.value = null;
   markdownReport.value = "";
@@ -461,32 +746,10 @@ async function handleScanFile(filePath: string) {
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
-  currentLogFilePath.value = filePath;
-  currentRawLogText.value = null;
-
-  try {
-    const res = await scanLogFile(
-      filePath,
-      effectivePackagePrefix.value,
-      config.value.maxClusters,
-      (evt) => {
-        scanProgress.value = evt;
-      }
-    );
-    scanResult.value = res;
-    if (res.clusters.length > 0) {
-      await handleSelectCluster(res.clusters[0]);
-    }
-  } catch (err) {
-    showToast(`日志解析失败：${String(err)}`);
-  } finally {
-    scanning.value = false;
-  }
+  showToast("已清空全部已导入日志");
 }
 
 async function handleParsePaste(rawText: string) {
-  currentLogFilePath.value = null;
-  currentRawLogText.value = rawText;
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
@@ -496,9 +759,22 @@ async function handleParsePaste(rawText: string) {
       effectivePackagePrefix.value,
       config.value.maxClusters
     );
-    scanResult.value = res;
+    const seq = nextSourceSeq++;
+    const pasteEntry: LogSourceEntry = {
+      id: `paste_${Date.now()}_${seq}`,
+      kind: "paste",
+      filePath: null,
+      rawText,
+      fileName: res.fileName || `粘贴日志 #${seq + 1}`,
+      colorIndex: seq,
+      scanResult: res,
+    };
+    logSources.value = [...logSources.value, pasteEntry];
+    activeScope.value = logSources.value.length > 1 ? pasteEntry.id : "all";
     if (res.clusters.length > 0) {
-      await handleSelectCluster(res.clusters[0]);
+      await handleSelectCluster(
+        scanResult.value?.clusters[0] ?? res.clusters[0]
+      );
     } else {
       showToast("未在粘贴内容中识别到 Java 报错堆栈，可直接切换「日志关键字检索」查询");
     }
@@ -510,6 +786,7 @@ async function handleParsePaste(rawText: string) {
 async function handleLoadDemo() {
   try {
     scanning.value = true;
+    scanningLabel.value = "正在准备内置演示工程与线上日志...";
     const demo = await setupDemoWorkspace();
     const demoProject: ProjectProfile = {
       id: "demo_workspace",
@@ -536,9 +813,10 @@ async function handleLoadDemo() {
     };
     await saveConfig(config.value);
     showToast("已生成内置演示工程、DDL 与 7.5 万行线上日志");
-    await handleScanFile(demo.logFilePath);
+    await handleAppendLogFiles([demo.logFilePath]);
   } catch (err) {
     scanning.value = false;
+    scanningLabel.value = null;
     showToast(`加载演示环境失败：${String(err)}`);
   }
 }
@@ -675,9 +953,13 @@ async function handleAnalyzeTrace(traceId: string) {
   traceError.value = null;
 
   try {
+    const filePaths = scopedLogSources.value
+      .map((s) => s.filePath)
+      .filter((p): p is string => Boolean(p && p.trim()));
     const summary = await prepareTraceTimeline({
-      filePath: currentLogFilePath.value,
-      rawText: currentRawLogText.value,
+      filePath: filePaths.length === 1 ? filePaths[0] : null,
+      filePaths: filePaths.length > 0 ? filePaths : null,
+      rawText: filePaths.length === 0 ? currentRawLogText.value : null,
       traceId: trimmed,
     });
     traceSummary.value = summary;
@@ -695,11 +977,17 @@ async function handleReanalyzeTrace() {
   await runTraceAiStream(traceSummary.value);
 }
 
-async function handleJumpFromTraceToLine(lineNumber: number) {
+async function handleJumpFromTraceToLine(payload: {
+  lineNumber: number;
+  filePath?: string | null;
+}) {
   traceDrawerOpen.value = false;
   workspaceMode.value = "search";
   await nextTick();
-  await logSearchPanelRef.value?.jumpToLineNumber(lineNumber);
+  await logSearchPanelRef.value?.jumpToLineNumber(
+    payload.lineNumber,
+    payload.filePath ?? null
+  );
 }
 
 async function runGlobalAiTriage() {
@@ -1219,8 +1507,10 @@ async function handleDeleteCase(caseId: string) {
       >
         <LogDropZone
           :scanning="scanning"
+          :scanning-label="scanningLabel"
           :progress="scanProgress"
           :dragging="dragging"
+          :has-files="logSources.length > 0"
           @pick-file="handlePickFile"
           @parse-paste="handleParsePaste"
           @load-demo="handleLoadDemo"
@@ -1231,9 +1521,14 @@ async function handleDeleteCase(caseId: string) {
           :selected-id="selectedCluster?.id ?? null"
           :triage-analyzing="triageAnalyzing"
           :has-triage-report="Boolean(triageMarkdown)"
+          :log-sources="logSources"
+          :active-scope="activeScope"
           @select="handleSelectCluster"
           @inspect-in-search="handleInspectClusterInSearch"
           @global-triage="handleOpenGlobalTriage"
+          @select-scope="handleSelectScope"
+          @remove-source="handleRemoveLogSource"
+          @clear-all-sources="handleClearAllLogSources"
         />
       </aside>
 
@@ -1328,8 +1623,11 @@ async function handleDeleteCase(caseId: string) {
             :file-path="currentLogFilePath"
             :raw-text="currentRawLogText"
             :file-name="scanResult?.fileName ?? null"
+            :log-sources="logSources"
+            :active-scope="activeScope"
             :config="config"
             :clusters="scanResult?.clusters ?? []"
+            @update:scope="handleSelectScope"
             @diagnose-snippet="handleDiagnoseSearchSnippet"
             @analyze-trace="handleAnalyzeTrace"
             @toast="showToast"
