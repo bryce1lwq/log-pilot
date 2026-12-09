@@ -1,0 +1,215 @@
+name: Build & Release (Windows & macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 构建目标平台
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+      windows_installer:
+        description: 同时生成 Windows NSIS 安装程序（*-setup.exe）
+        type: boolean
+        default: false
+      macos_target:
+        description: macOS 芯片架构
+        type: choice
+        default: aarch64-apple-darwin
+        options:
+          - aarch64-apple-darwin
+          - universal-apple-darwin
+          - x86_64-apple-darwin
+      publish_release:
+        description: 自动创建/更新 GitHub Draft Release 并挂载安装包
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Read app version
+        id: meta
+        shell: pwsh
+        run: |
+          $conf = Get-Content -Raw -Path "src-tauri/tauri.conf.json" | ConvertFrom-Json
+          echo "version=$($conf.version)" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows binary (and optional NSIS installer)
+        shell: pwsh
+        env:
+          CI: "true"
+        run: |
+          if ("${{ inputs.windows_installer }}" -eq "true") {
+            @{
+              bundle = @{
+                active  = $true
+                targets = @("nsis")
+              }
+            } | ConvertTo-Json -Depth 4 | Set-Content -Path "src-tauri/tauri.ci.windows.conf.json" -Encoding UTF8
+            npm run tauri build -- --config src-tauri/tauri.ci.windows.conf.json
+          } else {
+            npm run tauri build
+          }
+
+      - name: Collect Windows artifacts
+        shell: pwsh
+        run: |
+          $outDir = "release-artifacts/windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $ver = "${{ steps.meta.outputs.version }}"
+          $exePath = "src-tauri/target/release/log-pilot.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected Windows executable not found: $exePath"
+          }
+          Copy-Item $exePath -Destination "$outDir/LogPilot_${ver}_x64_portable.exe"
+
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          if (Test-Path $nsisDir) {
+            Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
+              Copy-Item $_.FullName -Destination $outDir
+            }
+          }
+
+          Get-ChildItem -Path $outDir
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogPilot-Windows-x64
+          path: release-artifacts/windows/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build-macos:
+    name: Build macOS (.dmg)
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-latest
+    env:
+      MACOS_TARGET: ${{ inputs.macos_target || 'aarch64-apple-darwin' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS Rust targets
+        run: |
+          if [ "$MACOS_TARGET" = "universal-apple-darwin" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add "$MACOS_TARGET"
+          fi
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build macOS bundle
+        env:
+          CI: "true"
+        run: npm run tauri build -- --target "$MACOS_TARGET"
+
+      - name: Collect macOS artifacts
+        run: |
+          mkdir -p release-artifacts/macos
+          cp src-tauri/target/${MACOS_TARGET}/release/bundle/dmg/*.dmg release-artifacts/macos/
+          ls -lh release-artifacts/macos/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogPilot-macOS-${{ env.MACOS_TARGET }}
+          path: release-artifacts/macos/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish Draft Release
+    needs: [build-windows, build-macos]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || inputs.publish_release == true) &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            TAG="v${VERSION}"
+          fi
+
+          ls -lh all-artifacts/
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-artifacts/* --clobber
+          else
+            gh release create "$TAG" all-artifacts/* \
+              --target "${GITHUB_SHA}" \
+              --title "LogPilot ${TAG}" \
+              --generate-notes \
+              --draft
+          fi
