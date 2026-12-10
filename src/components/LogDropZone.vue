@@ -56,15 +56,15 @@ function formatMB(bytes: number): string {
 
     <div v-else class="space-y-3">
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2.5">
+        <div class="flex min-w-0 items-center gap-2.5">
           <div
-            class="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-100 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400"
+            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-100 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400"
           >
             <UploadCloud class="h-5 w-5" />
           </div>
-          <div>
+          <div class="min-w-0">
             <p class="text-xs font-semibold text-slate-800 dark:text-slate-100">
-              拖入大型 Java 日志文件（支持多文件与百 MB 级）
+              拖入 Java 日志文件（支持多文件 / 百 MB 级）
             </p>
             <p class="text-[11px] text-slate-500 dark:text-slate-400">
               {{
@@ -82,7 +82,7 @@ function formatMB(bytes: number): string {
           class="flex-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition"
           @click="emit('pick-file')"
         >
-          {{ hasFiles ? "+ 追加日志文件" : "选择日志文件" }}
+          {{ hasFiles ? "+ 追加文件" : "选择日志文件" }}
         </button>
         <button
           class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"

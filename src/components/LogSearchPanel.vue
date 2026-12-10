@@ -2534,9 +2534,9 @@ onBeforeUnmount(() => {
           class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2 text-[11px]"
         >
           <div class="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-300">
-            <!-- Active Context File Badge (Multi-File Mode) -->
+            <!-- Active Context File Badge (Multi-File Search / Jump Mode) -->
             <span
-              v-if="isMultiFileLoaded && contextResult"
+              v-if="!browseMode && isMultiFileLoaded && contextResult"
               class="inline-flex max-w-[240px] items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium"
               :class="filePillClass(activeContextColorIndex)"
               :title="activeContextFilePath || activeContextFileName"
@@ -2566,16 +2566,9 @@ onBeforeUnmount(() => {
               </option>
             </select>
 
-            <span v-if="contextResult" class="font-mono">
-              <span
-                v-if="browseMode"
-                class="mr-1 font-sans text-sky-600 dark:text-sky-400 font-medium"
-              >
-                全文浏览
-              </span>
+            <span v-if="!browseMode && contextResult" class="font-mono">
               L{{ contextResult.startLine }}~{{ contextResult.endLine }}
               <span
-                v-if="!browseMode"
                 class="ml-1 text-rose-600 dark:text-rose-400 font-semibold"
               >
                 (定位 L{{ contextResult.targetLine }})

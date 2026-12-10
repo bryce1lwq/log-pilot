@@ -299,16 +299,27 @@ function formatSize(bytes: number): string {
       v-else-if="scanResult"
       class="mb-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 px-3 py-2 text-[11px]"
     >
-      <div class="flex items-center justify-between text-slate-700 dark:text-slate-300">
-        <span class="truncate font-medium" :title="scanResult.fileName">
+      <div class="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+        <span class="min-w-0 flex-1 truncate font-medium" :title="scanResult.fileName">
           {{ scanResult.fileName }}
         </span>
-        <span
-          class="flex items-center gap-1 rounded bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300 font-mono"
-        >
-          <Zap class="h-3 w-3" />
-          {{ scanResult.elapsedMs }} ms
-        </span>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <span
+            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300 font-mono"
+          >
+            <Zap class="h-3 w-3 shrink-0" />
+            {{ scanResult.elapsedMs }} ms
+          </span>
+          <button
+            type="button"
+            title="清空当前已导入日志"
+            class="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
+            @click="emit('clear-all-sources')"
+          >
+            <X class="h-3 w-3 shrink-0" />
+            清空
+          </button>
+        </div>
       </div>
       <div class="mt-1 flex items-center gap-3 text-slate-500 dark:text-slate-400">
         <span>{{ formatSize(scanResult.fileSizeBytes) }}</span>
