@@ -40,6 +40,8 @@ export interface FileClusterSource {
   occurrenceLines: number[];
 }
 
+export type ClusterKind = "stack_exception" | "soft_biz_error" | "app_error";
+
 export interface ErrorCluster {
   id: string;
   fingerprint: string;
@@ -54,6 +56,11 @@ export interface ErrorCluster {
   rawSample: string;
   occurrenceLines?: number[];
   fileSources?: FileClusterSource[];
+  clusterKind?: ClusterKind | string;
+  logLevel?: string;
+  bizCode?: string | null;
+  bizMsg?: string | null;
+  sourceLocation?: string | null;
 }
 
 export interface LogSourceEntry {
@@ -257,4 +264,34 @@ export interface AiSearchFilterResult {
   explanation: string;
   warnings: string[];
   offlineFallback: boolean;
+}
+
+export interface SoftErrorGroupSummary {
+  key: string;
+  bizCode: string | null;
+  bizMsg: string;
+  sourceLocation: string | null;
+  logLevel: string;
+  count: number;
+  ratio: number;
+  firstSeen: string;
+  lastSeen: string;
+  sampleTraceIds: string[];
+  sampleBizKeys: string[];
+  sanitizedSamples: string[];
+  occurrenceLines: number[];
+  clusterId: string | null;
+}
+
+export interface SoftErrorAnalysisSummary {
+  scopeLabel: string;
+  totalScannedLines: number;
+  totalSoftErrors: number;
+  uniqueGroups: number;
+  uniqueBizCodes: number;
+  firstTimestamp: string;
+  lastTimestamp: string;
+  sanitizedHits: number;
+  truncated: boolean;
+  groups: SoftErrorGroupSummary[];
 }

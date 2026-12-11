@@ -117,6 +117,20 @@ pub struct ErrorCluster {
     pub raw_sample: String,
     #[serde(default)]
     pub occurrence_lines: Vec<usize>,
+    #[serde(default = "default_cluster_kind")]
+    pub cluster_kind: String,
+    #[serde(default)]
+    pub log_level: String,
+    #[serde(default)]
+    pub biz_code: Option<String>,
+    #[serde(default)]
+    pub biz_msg: Option<String>,
+    #[serde(default)]
+    pub source_location: Option<String>,
+}
+
+fn default_cluster_kind() -> String {
+    "stack_exception".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,4 +400,46 @@ pub struct AiSearchFilterResult {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub offline_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftErrorGroupSummary {
+    pub key: String,
+    #[serde(default)]
+    pub biz_code: Option<String>,
+    pub biz_msg: String,
+    #[serde(default)]
+    pub source_location: Option<String>,
+    #[serde(default)]
+    pub log_level: String,
+    pub count: usize,
+    pub ratio: f64,
+    pub first_seen: String,
+    pub last_seen: String,
+    #[serde(default)]
+    pub sample_trace_ids: Vec<String>,
+    #[serde(default)]
+    pub sample_biz_keys: Vec<String>,
+    #[serde(default)]
+    pub sanitized_samples: Vec<String>,
+    #[serde(default)]
+    pub occurrence_lines: Vec<usize>,
+    #[serde(default)]
+    pub cluster_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftErrorAnalysisSummary {
+    pub scope_label: String,
+    pub total_scanned_lines: usize,
+    pub total_soft_errors: usize,
+    pub unique_groups: usize,
+    pub unique_biz_codes: usize,
+    pub first_timestamp: String,
+    pub last_timestamp: String,
+    pub sanitized_hits: usize,
+    pub truncated: bool,
+    pub groups: Vec<SoftErrorGroupSummary>,
 }

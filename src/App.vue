@@ -37,6 +37,7 @@ import {
   parsePastedLog,
   pickLogFiles,
   prepareDiagnosisContext,
+  prepareSoftErrorSummaryFromClusters,
   prepareTraceTimeline,
   saveCase,
   saveConfig,
@@ -45,6 +46,7 @@ import {
   startAiDiagnosis,
   startDiagnosisFollowup,
   startGlobalAiTriage,
+  startSoftErrorAiSummary,
   startTraceAiAnalysis,
 } from "./api/tauri";
 import {
@@ -65,6 +67,7 @@ import type {
   PreparedContext,
   ProjectProfile,
   ScanProgressEvent,
+  SoftErrorAnalysisSummary,
   SqlGuardReport,
   TraceTimelineSummary,
 } from "./types";
@@ -238,6 +241,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 const workspaceMode = ref<"diagnosis" | "search">("diagnosis");
 const logSources = ref<LogSourceEntry[]>([]);
 const activeScope = ref<string>("all");
+const diagnosisPanelRef = ref<InstanceType<typeof DiagnosisPanel> | null>(null);
 const logSearchPanelRef = ref<InstanceType<typeof LogSearchPanel> | null>(null);
 let nextSourceSeq = 0;
 
@@ -366,6 +370,16 @@ const currentRawLogText = computed<string | null>(() => {
   return pasteSrc?.rawText ?? null;
 });
 
+const softErrorClusterCount = computed<number>(() => {
+  const clusters = scanResult.value?.clusters ?? [];
+  return clusters.filter(
+    (c) =>
+      c.clusterKind === "soft_biz_error" ||
+      c.clusterKind === "app_error" ||
+      c.exceptionType === "ApplicationErrorLog"
+  ).length;
+});
+
 const selectedCluster = ref<ErrorCluster | null>(null);
 const preparedContext = ref<PreparedContext | null>(null);
 const preparing = ref(false);
@@ -388,6 +402,13 @@ const triageDrawerOpen = ref(false);
 const triageAnalyzing = ref(false);
 const triageMarkdown = ref("");
 const triageError = ref<string | null>(null);
+
+const softSummaryPreparing = ref(false);
+const softSummaryAnalyzing = ref(false);
+const softSummaryData = ref<SoftErrorAnalysisSummary | null>(null);
+const softSummaryMarkdown = ref("");
+const softSummaryError = ref<string | null>(null);
+const softSummarySourceKey = ref<string>("");
 
 const toastMessage = ref<string | null>(null);
 
@@ -608,6 +629,11 @@ async function handleAppendLogFiles(rawPaths: string[]) {
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummaryAnalyzing.value = false;
+  softSummarySourceKey.value = "";
 
   const addedEntries: LogSourceEntry[] = [];
   const failedNames: string[] = [];
@@ -684,6 +710,10 @@ function handleSelectScope(scope: string) {
   activeScope.value = scope;
   triageMarkdown.value = "";
   triageError.value = null;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummarySourceKey.value = "";
   const merged = scanResult.value;
   if (!merged || merged.clusters.length === 0) {
     selectedCluster.value = null;
@@ -710,6 +740,10 @@ function handleRemoveLogSource(sourceId: string) {
   }
   triageMarkdown.value = "";
   triageError.value = null;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummarySourceKey.value = "";
   if (logSources.value.length === 0) {
     selectedCluster.value = null;
     preparedContext.value = null;
@@ -746,6 +780,11 @@ function handleClearAllLogSources() {
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummaryAnalyzing.value = false;
+  softSummarySourceKey.value = "";
   showToast("已清空全部已导入日志");
 }
 
@@ -753,6 +792,11 @@ async function handleParsePaste(rawText: string) {
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummaryAnalyzing.value = false;
+  softSummarySourceKey.value = "";
   try {
     const res = await parsePastedLog(
       rawText,
@@ -893,6 +937,7 @@ async function prepareClusterSelection(cluster: ErrorCluster) {
 
 async function handleSelectCluster(cluster: ErrorCluster) {
   workspaceMode.value = "diagnosis";
+  diagnosisPanelRef.value?.switchTab("ai");
   await prepareClusterSelection(cluster);
 }
 
@@ -1029,6 +1074,91 @@ async function handleOpenGlobalTriage() {
 async function handleSelectClusterFromTriage(cluster: ErrorCluster) {
   triageDrawerOpen.value = false;
   await handleSelectCluster(cluster);
+}
+
+async function runSoftErrorAiStream(summary: SoftErrorAnalysisSummary) {
+  if (summary.groups.length === 0) {
+    softSummaryAnalyzing.value = false;
+    softSummaryMarkdown.value = "";
+    softSummaryError.value = null;
+    return;
+  }
+  softSummaryAnalyzing.value = true;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  try {
+    await startSoftErrorAiSummary(summary, config.value, (evt) => {
+      if (evt.event === "delta") {
+        softSummaryMarkdown.value += evt.data.content;
+      } else if (evt.event === "done") {
+        softSummaryMarkdown.value = evt.data.fullContent;
+        softSummaryAnalyzing.value = false;
+      } else if (evt.event === "error") {
+        softSummaryError.value = evt.data.message;
+        softSummaryAnalyzing.value = false;
+        showToast(`AI 业务异常归纳失败：${evt.data.message}`);
+      }
+    });
+  } catch (err) {
+    softSummaryError.value = String(err);
+    softSummaryAnalyzing.value = false;
+    showToast(`调用 AI 业务异常归纳失败：${String(err)}`);
+  }
+}
+
+async function ensureClusterSoftSummaryPrepared(): Promise<SoftErrorAnalysisSummary | null> {
+  if (!scanResult.value || scanResult.value.clusters.length === 0) {
+    return null;
+  }
+  const cacheKey = `clusters:${activeScope.value}:${scanResult.value.totalErrorEvents}:${scanResult.value.clusters.length}`;
+  if (softSummarySourceKey.value === cacheKey && softSummaryData.value) {
+    return softSummaryData.value;
+  }
+  softSummarySourceKey.value = cacheKey;
+  softSummaryPreparing.value = true;
+  softSummaryAnalyzing.value = false;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  try {
+    const summary = await prepareSoftErrorSummaryFromClusters(scanResult.value);
+    softSummaryData.value = summary;
+    return summary;
+  } catch (err) {
+    softSummaryError.value = String(err);
+    showToast(`准备软报错统计失败：${String(err)}`);
+    return null;
+  } finally {
+    softSummaryPreparing.value = false;
+  }
+}
+
+async function handleOpenSoftTabInDiagnosis() {
+  await ensureClusterSoftSummaryPrepared();
+}
+
+async function handleRunSoftErrorAiFromTab() {
+  if (softSummaryAnalyzing.value) return;
+  const summary = await ensureClusterSoftSummaryPrepared();
+  if (summary && summary.groups.length > 0) {
+    await runSoftErrorAiStream(summary);
+  }
+}
+
+async function handleSelectClusterFromSoftSummary(clusterId: string) {
+  const found = scanResult.value?.clusters.find((c) => c.id === clusterId);
+  if (!found) return;
+  await handleSelectCluster(found);
+}
+
+async function handleSearchKeywordFromSoftSummary(keyword: string) {
+  workspaceMode.value = "search";
+  await nextTick();
+  await logSearchPanelRef.value?.searchByKeyword(keyword);
+}
+
+async function handleAnalyzeTraceFromSoftSummary(traceId: string) {
+  await handleAnalyzeTrace(traceId);
 }
 
 async function handleDiagnose() {
@@ -1601,6 +1731,7 @@ async function handleDeleteCase(caseId: string) {
 
         <div class="flex-1 overflow-hidden">
           <DiagnosisPanel
+            ref="diagnosisPanelRef"
             v-show="workspaceMode === 'diagnosis'"
             :cluster="selectedCluster"
             :context="preparedContext"
@@ -1610,12 +1741,23 @@ async function handleDeleteCase(caseId: string) {
             :sql-guard="sqlGuard"
             :followups="followupTurns"
             :followup-loading="followupLoading"
+            :soft-error-count="softErrorClusterCount"
+            :soft-preparing="softSummaryPreparing"
+            :soft-analyzing="softSummaryAnalyzing"
+            :soft-summary="softSummaryData"
+            :soft-markdown="softSummaryMarkdown"
+            :soft-error="softSummaryError"
             @diagnose="handleDiagnose"
             @save-case="handleSaveCase"
             @inspect-in-search="handleInspectClusterInSearch"
             @track-trace-id="handleTrackTraceIdInSearch"
             @ask-followup="handleAskFollowup"
             @clear-followups="handleClearFollowups"
+            @open-soft-tab="handleOpenSoftTabInDiagnosis"
+            @run-soft-ai="handleRunSoftErrorAiFromTab"
+            @select-cluster-id="handleSelectClusterFromSoftSummary"
+            @search-keyword="handleSearchKeywordFromSoftSummary"
+            @analyze-trace="handleAnalyzeTraceFromSoftSummary"
           />
           <LogSearchPanel
             ref="logSearchPanelRef"

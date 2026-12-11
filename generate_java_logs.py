@@ -450,6 +450,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    #复制到终端中执行  python G:\BaiduNetdiskDownload\test_log\generate_java_logs.py --size-mb 500
     args = parse_args()
     if args.size_mb <= 0:
         print("Error: --size-mb must be > 0", file=sys.stderr)
