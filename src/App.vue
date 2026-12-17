@@ -30,7 +30,9 @@ import CaseDrawer from "./components/CaseDrawer.vue";
 import TraceAnalysisDrawer from "./components/TraceAnalysisDrawer.vue";
 import GlobalTriageDrawer from "./components/GlobalTriageDrawer.vue";
 import {
+  checkAppUpdates,
   deleteCase,
+  getAppVersion,
   listCases,
   listLlmModels,
   loadConfig,
@@ -69,9 +71,11 @@ import type {
   PreparedContext,
   ProjectProfile,
   ScanProgressEvent,
+  SettingsTab,
   SoftErrorAnalysisSummary,
   SqlGuardReport,
   TraceTimelineSummary,
+  UpdateCheckResult,
 } from "./types";
 
 const config = ref<AppConfig>({
@@ -86,6 +90,7 @@ const config = ref<AppConfig>({
   customPrompt: "",
   projects: [],
   activeProjectId: "auto",
+  autoCheckUpdate: true,
 });
 
 const isMac =
@@ -125,6 +130,55 @@ async function handleWindowClose() {
 }
 
 const settingsOpen = ref(false);
+const settingsInitialTab = ref<SettingsTab>("general");
+const appVersion = ref("0.1.2");
+const updateInfo = ref<UpdateCheckResult | null>(null);
+const checkingUpdate = ref(false);
+const updateError = ref<string | null>(null);
+const hasAppUpdate = computed(() =>
+  Boolean(updateInfo.value?.hasUpdate && updateInfo.value?.latestVersion)
+);
+
+function openSettings(tab: SettingsTab = "general") {
+  settingsInitialTab.value = tab;
+  settingsOpen.value = true;
+}
+
+async function runCheckUpdates(silent = false) {
+  if (checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  if (!silent) {
+    updateError.value = null;
+  }
+  try {
+    const res = await checkAppUpdates();
+    updateInfo.value = res;
+    updateError.value = null;
+  } catch (err) {
+    if (!silent) {
+      updateError.value = String(err);
+    } else {
+      console.warn("silent update check skipped:", err);
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function handleToggleAutoCheckUpdate(enabled: boolean) {
+  const next: AppConfig = {
+    ...config.value,
+    autoCheckUpdate: enabled,
+  };
+  config.value = next;
+  try {
+    await saveConfig(next);
+    showToast(enabled ? "已开启启动时自动检查更新" : "已关闭启动时自动检查更新");
+  } catch (err) {
+    showToast(`保存自动检查设置失败：${String(err)}`);
+  }
+}
+
 const casesOpen = ref(false);
 const cases = ref<DiagnosisCase[]>([]);
 
@@ -446,7 +500,7 @@ function handleDocMouseDown(e: MouseEvent) {
 
 function toggleProjectMenu() {
   if ((config.value.projects ?? []).length === 0) {
-    settingsOpen.value = true;
+    openSettings("projects");
     return;
   }
   modelMenuOpen.value = false;
@@ -493,7 +547,7 @@ async function fetchQuickModels() {
 
 function toggleModelMenu() {
   if (!isOnlineLlmConfigured.value) {
-    settingsOpen.value = true;
+    openSettings("ai");
     return;
   }
   projectMenuOpen.value = false;
@@ -516,16 +570,21 @@ onMounted(async () => {
   document.addEventListener("mousedown", handleDocMouseDown);
   window.addEventListener("keydown", handleGlobalKeydown);
   try {
-    const loaded = await loadConfig();
+    const [loaded, ver] = await Promise.all([loadConfig(), getAppVersion()]);
+    appVersion.value = ver;
     config.value = {
       ...loaded,
       theme: normalizeTheme(loaded.theme),
       customPrompt: loaded.customPrompt ?? "",
       projects: loaded.projects ?? [],
       activeProjectId: loaded.activeProjectId || "auto",
+      autoCheckUpdate: loaded.autoCheckUpdate ?? true,
     };
     applyTheme(config.value.theme, true);
     cases.value = await listCases();
+    if (config.value.autoCheckUpdate !== false) {
+      void runCheckUpdates(true);
+    }
   } catch (err) {
     console.error("init error:", err);
   }
@@ -588,6 +647,7 @@ async function handleSaveConfig(next: AppConfig) {
     customPrompt: next.customPrompt ?? "",
     projects: next.projects ?? [],
     activeProjectId: next.activeProjectId || "auto",
+    autoCheckUpdate: next.autoCheckUpdate ?? config.value.autoCheckUpdate ?? true,
   };
   applyTheme(config.value.theme, true);
   if (endpointChanged) {
@@ -1602,7 +1662,7 @@ async function handleDeleteCase(caseId: string) {
                 class="w-full rounded-lg px-2.5 py-1.5 text-center text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-200"
                 @click="
                   projectMenuOpen = false;
-                  settingsOpen = true;
+                  openSettings('projects');
                 "
               >
                 管理 / 新增项目配置...
@@ -1711,7 +1771,7 @@ async function handleDeleteCase(caseId: string) {
                 class="w-full rounded-lg px-2.5 py-1.5 text-center text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-200"
                 @click="
                   modelMenuOpen = false;
-                  settingsOpen = true;
+                  openSettings('ai');
                 "
               >
                 打开完整模型与接口设置...
@@ -1729,11 +1789,20 @@ async function handleDeleteCase(caseId: string) {
         </button>
 
         <button
-          class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
-          @click="settingsOpen = true"
+          class="relative flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+          :title="
+            hasAppUpdate
+              ? `发现新版本 v${updateInfo?.latestVersion}，前往「设置 → 关于」查看`
+              : '设置'
+          "
+          @click="openSettings('general')"
         >
           <Settings class="h-3.5 w-3.5" />
           设置
+          <span
+            v-if="hasAppUpdate"
+            class="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-orange-500 ring-2 ring-white dark:ring-slate-900"
+          />
         </button>
 
         <!-- Windows Native-Style Window Controls -->
@@ -1933,8 +2002,15 @@ async function handleDeleteCase(caseId: string) {
     <SettingsModal
       :open="settingsOpen"
       :config="config"
+      :initial-tab="settingsInitialTab"
+      :app-version="appVersion"
+      :update-info="updateInfo"
+      :checking-update="checkingUpdate"
+      :update-error="updateError"
       @close="settingsOpen = false"
       @save="handleSaveConfig"
+      @check-update="runCheckUpdates(false)"
+      @toggle-auto-check-update="handleToggleAutoCheckUpdate"
     />
 
     <CaseDrawer

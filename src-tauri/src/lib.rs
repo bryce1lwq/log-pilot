@@ -9,12 +9,13 @@ mod models;
 mod sanitizer;
 mod soft_error;
 mod store;
+mod updater;
 
 use models::{
     AiSearchFilterResult, AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster,
     ExportLogResult, FileLineTarget, LlmModelsResult, LlmTestResult, LogContextResult,
     LogScanResult, LogSearchResult, PreparedContext, ResolvedLogInputsResult, ScanProgressEvent,
-    SoftErrorAnalysisSummary, StreamChunkEvent, TraceTimelineSummary,
+    SoftErrorAnalysisSummary, StreamChunkEvent, TraceTimelineSummary, UpdateCheckResult,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -525,6 +526,21 @@ async fn setup_demo_workspace(app: AppHandle) -> Result<DemoWorkspaceInfo, Strin
         .map_err(|e| format!("生成演示数据失败: {e}"))?
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::current_app_version()
+}
+
+#[tauri::command]
+async fn check_app_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_github_updates().await
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -565,6 +581,9 @@ pub fn run() {
             save_case,
             delete_case,
             setup_demo_workspace,
+            get_app_version,
+            check_app_updates,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

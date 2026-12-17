@@ -8,6 +8,10 @@ fn default_active_project_id() -> String {
     "auto".to_string()
 }
 
+fn default_auto_check_update() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectProfile {
@@ -42,6 +46,8 @@ pub struct AppConfig {
     pub projects: Vec<ProjectProfile>,
     #[serde(default = "default_active_project_id")]
     pub active_project_id: String,
+    #[serde(default = "default_auto_check_update")]
+    pub auto_check_update: bool,
 }
 
 impl AppConfig {
@@ -86,6 +92,7 @@ impl Default for AppConfig {
             custom_prompt: String::new(),
             projects: Vec::new(),
             active_project_id: default_active_project_id(),
+            auto_check_update: default_auto_check_update(),
         }
     }
 }
@@ -488,4 +495,29 @@ pub struct SoftErrorAnalysisSummary {
     pub sanitized_hits: usize,
     pub truncated: bool,
     pub groups: Vec<SoftErrorGroupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseNoteItem {
+    pub version: String,
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub html_url: String,
+    pub published_at: String,
+    pub prerelease: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub release_notes: Option<String>,
+    pub recent_releases: Vec<ReleaseNoteItem>,
+    pub status_message: String,
 }

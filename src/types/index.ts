@@ -1,5 +1,7 @@
 export type AppTheme = "dark" | "light";
 
+export type SettingsTab = "general" | "projects" | "ai" | "about";
+
 export interface ProjectProfile {
   id: string;
   name: string;
@@ -20,6 +22,7 @@ export interface AppConfig {
   customPrompt: string;
   projects: ProjectProfile[];
   activeProjectId: string;
+  autoCheckUpdate?: boolean;
 }
 
 export interface StackFrame {
@@ -327,4 +330,25 @@ export interface SoftErrorAnalysisSummary {
   sanitizedHits: number;
   truncated: boolean;
   groups: SoftErrorGroupSummary[];
+}
+
+export interface ReleaseNoteItem {
+  version: string;
+  tagName: string;
+  name: string;
+  body: string;
+  htmlUrl: string;
+  publishedAt: string;
+  prerelease: boolean;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+  recentReleases: ReleaseNoteItem[];
+  statusMessage: string;
 }

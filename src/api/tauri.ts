@@ -20,6 +20,7 @@ import type {
   SoftErrorAnalysisSummary,
   StreamChunkEvent,
   TraceTimelineSummary,
+  UpdateCheckResult,
 } from "../types";
 
 export async function loadConfig(): Promise<AppConfig> {
@@ -365,6 +366,30 @@ export async function deleteCase(caseId: string): Promise<DiagnosisCase[]> {
 
 export async function setupDemoWorkspace(): Promise<DemoWorkspaceInfo> {
   return invoke<DemoWorkspaceInfo>("setup_demo_workspace");
+}
+
+export async function getAppVersion(): Promise<string> {
+  try {
+    return await invoke<string>("get_app_version");
+  } catch {
+    return "0.1.2";
+  }
+}
+
+export async function checkAppUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_app_updates");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  try {
+    await invoke("open_external_url", { url });
+  } catch (err) {
+    if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function pickLogFiles(): Promise<string[]> {
