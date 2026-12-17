@@ -49,7 +49,7 @@ const recentUpdatesOpen = ref(false);
 const openingLinkError = ref<string | null>(null);
 
 const displayVersion = computed(
-  () => props.updateInfo?.currentVersion || props.appVersion || "0.1.2"
+  () => props.updateInfo?.currentVersion || props.appVersion || "0.1.3"
 );
 
 const latestVersion = computed(() => props.updateInfo?.latestVersion ?? null);

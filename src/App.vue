@@ -135,7 +135,7 @@ async function handleWindowClose() {
 
 const settingsOpen = ref(false);
 const settingsInitialTab = ref<SettingsTab>("general");
-const appVersion = ref("0.1.2");
+const appVersion = ref("0.1.3");
 const updateInfo = ref<UpdateCheckResult | null>(null);
 const checkingUpdate = ref(false);
 const updateError = ref<string | null>(null);

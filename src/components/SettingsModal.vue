@@ -57,7 +57,7 @@ const props = withDefaults(
   }>(),
   {
     initialTab: "general",
-    appVersion: "0.1.2",
+    appVersion: "0.1.3",
     updateInfo: null,
     checkingUpdate: false,
     updateError: null,
