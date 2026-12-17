@@ -79,33 +79,33 @@ function formatMB(bytes: number): string {
         </div>
       </div>
 
-      <div class="flex flex-wrap gap-1.5">
+      <div class="flex flex-nowrap items-center gap-1.5">
         <button
-          class="flex-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition"
+          class="min-w-0 flex-1 whitespace-nowrap rounded-lg bg-sky-600 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 transition"
           @click="emit('pick-file')"
         >
           {{ hasFiles ? "+ 追加文件/压缩包" : "选择日志/压缩包" }}
         </button>
         <button
           title="选择包含多个日志或压缩切片的文件夹"
-          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+          class="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
           @click="emit('pick-folder')"
         >
-          <FolderOpen class="h-3.5 w-3.5" />
+          <FolderOpen class="h-3 w-3 shrink-0" />
           目录
         </button>
         <button
-          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+          class="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
           @click="showPaste = !showPaste"
         >
-          <ClipboardPaste class="h-3.5 w-3.5" />
+          <ClipboardPaste class="h-3 w-3 shrink-0" />
           粘贴
         </button>
         <button
-          class="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition"
+          class="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition"
           @click="emit('load-demo')"
         >
-          <Sparkles class="h-3.5 w-3.5" />
+          <Sparkles class="h-3 w-3 shrink-0" />
           演示
         </button>
       </div>
