@@ -15,6 +15,7 @@ import type {
   LogScanResult,
   LogSearchResult,
   PreparedContext,
+  ResolvedLogInputsResult,
   ScanProgressEvent,
   SoftErrorAnalysisSummary,
   StreamChunkEvent,
@@ -27,6 +28,12 @@ export async function loadConfig(): Promise<AppConfig> {
 
 export async function saveConfig(config: AppConfig): Promise<void> {
   return invoke("save_config", { config });
+}
+
+export async function resolveLogInputs(
+  paths: string[]
+): Promise<ResolvedLogInputsResult> {
+  return invoke<ResolvedLogInputsResult>("resolve_log_inputs", { paths });
 }
 
 export async function scanLogFile(
@@ -364,9 +371,12 @@ export async function pickLogFiles(): Promise<string[]> {
   const selected = (await open({
     multiple: true,
     directory: false,
-    title: "选择 Java 线上日志文件（支持多选）",
+    title: "选择 Java 线上日志或压缩包（支持 .log / .gz / .zip / .tar.gz 多选）",
     filters: [
-      { name: "日志文件", extensions: ["log", "txt", "out"] },
+      {
+        name: "日志与压缩包",
+        extensions: ["log", "txt", "out", "gz", "zip", "tgz", "tar"],
+      },
       { name: "所有文件", extensions: ["*"] },
     ],
   })) as string | string[] | null;
@@ -377,6 +387,15 @@ export async function pickLogFiles(): Promise<string[]> {
     return selected.filter((p): p is string => typeof p === "string" && Boolean(p.trim()));
   }
   return [];
+}
+
+export async function pickLogDirectory(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: true,
+    title: "选择日志切片所在目录（自动递归识别 .log / .gz / .zip）",
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function pickDirectory(title: string): Promise<string | null> {

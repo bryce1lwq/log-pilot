@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { UploadCloud, ClipboardPaste, Sparkles, Loader2 } from "lucide-vue-next";
+import { UploadCloud, ClipboardPaste, Sparkles, Loader2, FolderOpen } from "lucide-vue-next";
 import type { ScanProgressEvent } from "../types";
 
 defineProps<{
@@ -13,6 +13,7 @@ defineProps<{
 
 const emit = defineEmits<{
   (e: "pick-file"): void;
+  (e: "pick-folder"): void;
   (e: "parse-paste", rawText: string): void;
   (e: "load-demo"): void;
 }>();
@@ -48,8 +49,9 @@ function formatMB(bytes: number): string {
       <p v-if="progress" class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
         已扫描 {{ progress.linesScanned.toLocaleString() }} 行（{{
           formatMB(progress.bytesRead)
-        }}
-        / {{ formatMB(progress.totalBytes) }}）· 已聚合
+        }}<template v-if="progress.totalBytes > progress.bytesRead">
+          / {{ formatMB(progress.totalBytes) }}</template
+        >）· 已聚合
         {{ progress.clustersFound }} 类异常
       </p>
     </div>
@@ -64,39 +66,47 @@ function formatMB(bytes: number): string {
           </div>
           <div class="min-w-0">
             <p class="text-xs font-semibold text-slate-800 dark:text-slate-100">
-              拖入 Java 日志文件（支持多文件 / 百 MB 级）
+              拖入日志 / .gz / .zip / .tar.gz 或文件夹
             </p>
             <p class="text-[11px] text-slate-500 dark:text-slate-400">
               {{
                 hasFiles
-                  ? "新选择或拖入的文件将默认追加到当前列表，自动去重"
-                  : "Rust 本机流式解析与聚合，零卡顿、不上传原始日志"
+                  ? "支持嵌套压缩包免解压直读，新拖入切片将自动自然序追加与去重"
+                  : "Rust 纯流式解压与聚合，零落盘明文、支持多切片联合检索"
               }}
             </p>
           </div>
         </div>
       </div>
 
-      <div class="flex flex-wrap gap-2">
+      <div class="flex flex-wrap gap-1.5">
         <button
           class="flex-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition"
           @click="emit('pick-file')"
         >
-          {{ hasFiles ? "+ 追加文件" : "选择日志文件" }}
+          {{ hasFiles ? "+ 追加文件/压缩包" : "选择日志/压缩包" }}
         </button>
         <button
-          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+          title="选择包含多个日志或压缩切片的文件夹"
+          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+          @click="emit('pick-folder')"
+        >
+          <FolderOpen class="h-3.5 w-3.5" />
+          目录
+        </button>
+        <button
+          class="flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
           @click="showPaste = !showPaste"
         >
           <ClipboardPaste class="h-3.5 w-3.5" />
-          粘贴堆栈
+          粘贴
         </button>
         <button
-          class="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition"
+          class="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition"
           @click="emit('load-demo')"
         >
           <Sparkles class="h-3.5 w-3.5" />
-          一键演示样例
+          演示
         </button>
       </div>
 

@@ -1,3 +1,4 @@
+use crate::log_source;
 use crate::models::{ErrorCluster, LogScanResult, ScanProgressEvent, StackFrame};
 use crate::soft_error;
 use aho_corasick::AhoCorasick;
@@ -5,8 +6,6 @@ use memchr::memmem;
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -270,117 +269,166 @@ where
     F: FnMut(ScanProgressEvent),
 {
     let start = Instant::now();
-    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown.log".to_string());
+    let locator = path.to_string_lossy();
 
-    let mut chunk = vec![0u8; READ_BUF_SIZE];
-    let mut carry: Vec<u8> = Vec::with_capacity(4096);
-    let mut bytes_read: u64 = 0;
-    let mut total_lines: usize = 0;
-    let mut total_error_events: usize = 0;
-    let mut clusters_map: HashMap<String, ErrorCluster> = HashMap::new();
-    let mut current_event = RawErrorEvent::default();
+    let (scan_core, truncated_warning) = log_source::with_log_reader(&locator, |reader, meta| {
+        let total_bytes = meta.estimated_total_bytes;
+        let file_name = meta.display_name.clone();
+        let compressed_size_bytes = meta.compressed_size_bytes;
 
-    loop {
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| format!("读取日志失败: {e}"))?;
-        if n == 0 {
-            if !carry.is_empty() {
+        let mut chunk = vec![0u8; READ_BUF_SIZE];
+        let mut carry: Vec<u8> = Vec::with_capacity(4096);
+        let mut bytes_read: u64 = 0;
+        let mut total_lines: usize = 0;
+        let mut total_error_events: usize = 0;
+        let mut clusters_map: HashMap<String, ErrorCluster> = HashMap::new();
+        let mut current_event = RawErrorEvent::default();
+        let mut first_timestamp: Option<String> = None;
+        let mut last_timestamp: Option<String> = None;
+
+        let mut track_ts = |line: &[u8]| {
+            if let Some((ts_bytes, _)) = parse_header_bytes(line) {
+                let ts_str = bytes_to_cow_str(ts_bytes);
+                if first_timestamp.is_none() {
+                    first_timestamp = Some(ts_str.clone().into_owned());
+                }
+                last_timestamp = Some(ts_str.into_owned());
+            }
+        };
+
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| format!("读取日志失败: {e}"))?;
+            if n == 0 {
+                if !carry.is_empty() {
+                    total_lines += 1;
+                    bytes_read += carry.len() as u64;
+                    let line = strip_line_ending_and_bom(&carry, total_lines == 1);
+                    track_ts(line);
+                    process_line_bytes(
+                        total_lines,
+                        line,
+                        package_prefix,
+                        &mut current_event,
+                        &mut clusters_map,
+                        &mut total_error_events,
+                    );
+                    carry.clear();
+                }
+                break;
+            }
+
+            let buf = &chunk[..n];
+            let mut start_pos = 0usize;
+
+            for pos in memchr::memchr_iter(b'\n', buf) {
                 total_lines += 1;
-                let line = strip_line_ending_and_bom(&carry, total_lines == 1);
-                process_line_bytes(
-                    total_lines,
-                    line,
-                    package_prefix,
-                    &mut current_event,
-                    &mut clusters_map,
-                    &mut total_error_events,
-                );
-                carry.clear();
+                if !carry.is_empty() {
+                    carry.extend_from_slice(&buf[start_pos..=pos]);
+                    bytes_read += carry.len() as u64;
+                    let line = strip_line_ending_and_bom(&carry, total_lines == 1);
+                    track_ts(line);
+                    process_line_bytes(
+                        total_lines,
+                        line,
+                        package_prefix,
+                        &mut current_event,
+                        &mut clusters_map,
+                        &mut total_error_events,
+                    );
+                    carry.clear();
+                } else {
+                    let raw = &buf[start_pos..=pos];
+                    bytes_read += raw.len() as u64;
+                    let line = strip_line_ending_and_bom(raw, total_lines == 1);
+                    track_ts(line);
+                    process_line_bytes(
+                        total_lines,
+                        line,
+                        package_prefix,
+                        &mut current_event,
+                        &mut clusters_map,
+                        &mut total_error_events,
+                    );
+                }
+                start_pos = pos + 1;
+
+                if total_lines % 20_000 == 0 {
+                    on_progress(ScanProgressEvent {
+                        bytes_read,
+                        total_bytes: total_bytes.max(bytes_read),
+                        lines_scanned: total_lines,
+                        clusters_found: clusters_map.len(),
+                    });
+                }
             }
-            break;
-        }
 
-        let buf = &chunk[..n];
-        let mut start_pos = 0usize;
-
-        for pos in memchr::memchr_iter(b'\n', buf) {
-            total_lines += 1;
-            if !carry.is_empty() {
-                carry.extend_from_slice(&buf[start_pos..=pos]);
-                bytes_read += carry.len() as u64;
-                let line = strip_line_ending_and_bom(&carry, total_lines == 1);
-                process_line_bytes(
-                    total_lines,
-                    line,
-                    package_prefix,
-                    &mut current_event,
-                    &mut clusters_map,
-                    &mut total_error_events,
-                );
-                carry.clear();
-            } else {
-                let raw = &buf[start_pos..=pos];
-                bytes_read += raw.len() as u64;
-                let line = strip_line_ending_and_bom(raw, total_lines == 1);
-                process_line_bytes(
-                    total_lines,
-                    line,
-                    package_prefix,
-                    &mut current_event,
-                    &mut clusters_map,
-                    &mut total_error_events,
-                );
-            }
-            start_pos = pos + 1;
-
-            if total_lines % 20_000 == 0 {
-                on_progress(ScanProgressEvent {
-                    bytes_read,
-                    total_bytes,
-                    lines_scanned: total_lines,
-                    clusters_found: clusters_map.len(),
-                });
+            if start_pos < n {
+                carry.extend_from_slice(&buf[start_pos..n]);
             }
         }
 
-        if start_pos < n {
-            carry.extend_from_slice(&buf[start_pos..n]);
+        if !current_event.is_empty() {
+            flush_event(
+                &current_event,
+                package_prefix,
+                &mut clusters_map,
+                &mut total_error_events,
+            );
         }
-    }
 
-    if !current_event.is_empty() {
-        flush_event(
-            &current_event,
-            package_prefix,
-            &mut clusters_map,
-            &mut total_error_events,
-        );
-    }
+        let final_size = if !meta.is_compressed {
+            total_bytes
+        } else {
+            bytes_read.max(total_bytes)
+        };
 
-    on_progress(ScanProgressEvent {
-        bytes_read: total_bytes,
-        total_bytes,
-        lines_scanned: total_lines,
-        clusters_found: clusters_map.len(),
-    });
+        on_progress(ScanProgressEvent {
+            bytes_read: final_size,
+            total_bytes: final_size,
+            lines_scanned: total_lines,
+            clusters_found: clusters_map.len(),
+        });
 
-    let mut clusters: Vec<ErrorCluster> = clusters_map.into_values().collect();
-    clusters.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.last_seen.cmp(&a.last_seen)));
-    clusters.truncate(max_clusters.max(1));
+        let mut clusters: Vec<ErrorCluster> = clusters_map.into_values().collect();
+        clusters.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.last_seen.cmp(&a.last_seen)));
+        clusters.truncate(max_clusters.max(1));
+
+        Ok((
+            file_name,
+            final_size,
+            compressed_size_bytes,
+            total_lines,
+            total_error_events,
+            clusters,
+            first_timestamp,
+            last_timestamp,
+        ))
+    })?;
+
+    let (
+        file_name,
+        file_size_bytes,
+        compressed_size_bytes,
+        total_lines,
+        total_error_events,
+        clusters,
+        first_timestamp,
+        last_timestamp,
+    ) = scan_core;
 
     Ok(LogScanResult {
         file_name,
-        file_size_bytes: total_bytes,
+        file_size_bytes,
         total_lines,
         elapsed_ms: start.elapsed().as_millis(),
         total_error_events,
         clusters,
+        compressed_size_bytes,
+        first_timestamp,
+        last_timestamp,
+        truncated_warning,
     })
 }
 
@@ -395,9 +443,19 @@ pub fn parse_raw_text(
     let mut clusters_map: HashMap<String, ErrorCluster> = HashMap::new();
     let mut current_event = RawErrorEvent::default();
 
+    let mut first_timestamp: Option<String> = None;
+    let mut last_timestamp: Option<String> = None;
+
     for raw_line in text.lines() {
         total_lines += 1;
         let line = strip_line_ending_and_bom(raw_line.as_bytes(), total_lines == 1);
+        if let Some((ts_bytes, _)) = parse_header_bytes(line) {
+            let ts_str = bytes_to_cow_str(ts_bytes);
+            if first_timestamp.is_none() {
+                first_timestamp = Some(ts_str.clone().into_owned());
+            }
+            last_timestamp = Some(ts_str.into_owned());
+        }
         process_line_bytes(
             total_lines,
             line,
@@ -428,6 +486,10 @@ pub fn parse_raw_text(
         elapsed_ms: start.elapsed().as_millis(),
         total_error_events,
         clusters,
+        compressed_size_bytes: None,
+        first_timestamp,
+        last_timestamp,
+        truncated_warning: None,
     }
 }
 

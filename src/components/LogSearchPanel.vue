@@ -279,6 +279,7 @@ const activeContextRawText = ref<string | null>(null);
 const browseMode = ref(false);
 const browseFileId = ref<string>("");
 const collapsedGroups = ref<Set<string>>(new Set());
+const searchViewMode = ref<"grouped" | "timeline">("grouped");
 const beforeLines = ref(30);
 const afterLines = ref(50);
 let contextRequestSeq = 0;
@@ -304,13 +305,50 @@ const allSources = computed<LogSourceEntry[]>(() => props.logSources ?? []);
 
 const isMultiFileLoaded = computed(() => allSources.value.length > 1);
 
+const GROUP_SCOPE_PREFIX = "group:";
+
 const scopedSources = computed<LogSourceEntry[]>(() => {
   const list = allSources.value;
   if (list.length === 0) return [];
   const scope = props.activeScope || "all";
   if (scope === "all") return list;
+  if (scope.startsWith(GROUP_SCOPE_PREFIX)) {
+    const gid = scope.slice(GROUP_SCOPE_PREFIX.length);
+    const matched = list.filter((s) => s.groupId === gid);
+    return matched.length > 0 ? matched : list;
+  }
   const found = list.find((s) => s.id === scope);
   return found ? [found] : list;
+});
+
+interface ScopeDropdownGroup {
+  groupId: string;
+  groupName: string;
+  items: LogSourceEntry[];
+}
+
+const scopeDropdownStructure = computed(() => {
+  const groups: ScopeDropdownGroup[] = [];
+  const byId = new Map<string, ScopeDropdownGroup>();
+  const standalone: LogSourceEntry[] = [];
+  for (const src of allSources.value) {
+    if (src.groupId) {
+      let grp = byId.get(src.groupId);
+      if (!grp) {
+        grp = {
+          groupId: src.groupId,
+          groupName: src.groupName || "归档分组",
+          items: [],
+        };
+        byId.set(src.groupId, grp);
+        groups.push(grp);
+      }
+      grp.items.push(src);
+    } else {
+      standalone.push(src);
+    }
+  }
+  return { groups, standalone };
 });
 
 const scopedFilePaths = computed<string[]>(() =>
@@ -387,8 +425,103 @@ const groupedMatches = computed<MatchGroup[]>(() => {
 const showFileGroups = computed(
   () =>
     groupedMatches.value.length > 1 ||
-    (isMultiFileLoaded.value && (props.activeScope || "all") === "all")
+    (isMultiFileLoaded.value && scopedSources.value.length > 1)
 );
+
+interface TimelineMatchRow {
+  match: LogSearchMatch;
+  flatIndex: number;
+  fileName: string;
+  shortLabel: string;
+  colorIndex: number;
+  sliceOrder: number;
+}
+
+function buildShortSliceLabel(fileName: string): string {
+  const stripped = fileName.replace(/(\.gz|\.log|\.txt|\.out)+$/i, "");
+  if (stripped.length <= 18) return stripped;
+  return `…${stripped.slice(-17)}`;
+}
+
+const timelineMatches = computed<TimelineMatchRow[]>(() => {
+  const res = searchResult.value;
+  if (!res || res.matches.length === 0) return [];
+
+  const orderByPath = new Map<string, number>();
+  scopedSources.value.forEach((src, i) => {
+    if (src.filePath) orderByPath.set(src.filePath, i);
+  });
+
+  const rows: TimelineMatchRow[] = res.matches.map((m, flatIndex) => {
+    const src = findSourceByFilePath(m.filePath);
+    const fname =
+      m.fileName ||
+      src?.fileName ||
+      (m.filePath ? extractFileBaseName(m.filePath) : props.fileName || "当前日志");
+    const sliceOrder = m.filePath ? (orderByPath.get(m.filePath) ?? 9999) : 0;
+    return {
+      match: m,
+      flatIndex,
+      fileName: fname,
+      shortLabel: buildShortSliceLabel(fname),
+      colorIndex: src?.colorIndex ?? sliceOrder,
+      sliceOrder,
+    };
+  });
+
+  rows.sort((a, b) => {
+    const ta = a.match.timestamp ?? "";
+    const tb = b.match.timestamp ?? "";
+    if (ta && tb && ta !== tb) {
+      return ta < tb ? -1 : 1;
+    }
+    if (a.sliceOrder !== b.sliceOrder) {
+      return a.sliceOrder - b.sliceOrder;
+    }
+    if (a.match.lineNumber !== b.match.lineNumber) {
+      return a.match.lineNumber - b.match.lineNumber;
+    }
+    return a.flatIndex - b.flatIndex;
+  });
+
+  return rows;
+});
+
+const adjacentSlices = computed<{
+  prev: LogSourceEntry | null;
+  next: LogSourceEntry | null;
+}>(() => {
+  const curPath = activeContextFilePath.value;
+  if (!curPath) return { prev: null, next: null };
+  const fileSlices = scopedSources.value.filter((s) => Boolean(s.filePath));
+  if (fileSlices.length < 2) return { prev: null, next: null };
+  const idx = fileSlices.findIndex((s) => s.filePath === curPath);
+  if (idx < 0) return { prev: null, next: null };
+  return {
+    prev: idx > 0 ? fileSlices[idx - 1] : null,
+    next: idx < fileSlices.length - 1 ? fileSlices[idx + 1] : null,
+  };
+});
+
+async function jumpToAdjacentSlice(
+  target: LogSourceEntry,
+  edge: "start" | "end"
+) {
+  if (!target.filePath) return;
+  activeContextFilePath.value = target.filePath;
+  activeContextRawText.value = null;
+  if (browseMode.value) {
+    browseFileId.value = target.id;
+  }
+  const targetLine =
+    edge === "end" ? Math.max(1, target.scanResult.totalLines) : 1;
+  currentContextTarget.value = targetLine;
+  inspectedLineNumber.value = targetLine;
+  clearRangeSelection();
+  beforeLines.value = edge === "end" ? 60 : 0;
+  afterLines.value = edge === "end" ? 20 : browseMode.value ? BROWSE_PAGE_SIZE - 1 : 80;
+  await loadContext(targetLine, true);
+}
 
 const allGroupsCollapsed = computed(
   () =>
@@ -1431,6 +1564,15 @@ function handleContextScroll() {
 
 function stepMatch(delta: number) {
   if (!searchResult.value || searchResult.value.matches.length === 0) return;
+  if (showFileGroups.value && searchViewMode.value === "timeline") {
+    const ordered = timelineMatches.value;
+    if (ordered.length === 0) return;
+    const curPos = ordered.findIndex((r) => r.flatIndex === selectedMatchIdx.value);
+    const nextPos =
+      curPos < 0 ? 0 : (curPos + delta + ordered.length) % ordered.length;
+    selectMatch(ordered[nextPos].flatIndex);
+    return;
+  }
   const total = searchResult.value.matches.length;
   const next =
     selectedMatchIdx.value < 0
@@ -2041,17 +2183,39 @@ onBeforeUnmount(() => {
           <select
             :value="activeScope || 'all'"
             title="切换检索与聚类作用域"
-            class="max-w-[220px] truncate bg-transparent font-mono text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
+            class="max-w-[240px] truncate bg-transparent font-mono text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
             @change="handleScopeDropdownChange"
           >
             <option
               value="all"
               class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
             >
-              全部文件 ({{ allSources.length }}) · 按文件分组
+              全部文件 ({{ allSources.length }}) · 联合检索
             </option>
+            <optgroup
+              v-for="grp in scopeDropdownStructure.groups"
+              :key="grp.groupId"
+              :label="`${grp.groupName} (${grp.items.length} 切片)`"
+              class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option
+                v-if="grp.items.length > 1"
+                :value="`group:${grp.groupId}`"
+                class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+              >
+                整包：{{ grp.groupName }} ({{ grp.items.length }} 切片)
+              </option>
+              <option
+                v-for="src in grp.items"
+                :key="src.id"
+                :value="src.id"
+                class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+              >
+                {{ src.fileName }}
+              </option>
+            </optgroup>
             <option
-              v-for="src in allSources"
+              v-for="src in scopeDropdownStructure.standalone"
               :key="src.id"
               :value="src.id"
               class="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
@@ -2232,14 +2396,24 @@ onBeforeUnmount(() => {
             }}</strong>
             处（{{ searchResult.matchedLines }} 行<template
               v-if="groupedMatches.length > 1"
-            >，分布在 {{ groupedMatches.length }} 个文件 · 按文件顺序分组</template
+            >，分布在 {{ groupedMatches.length }} 个切片 ·
+              {{ searchViewMode === "timeline" ? "按时间线合并" : "按文件分组" }}</template
             >）·
             <span class="font-mono">{{ searchResult.elapsedMs }} ms</span>
             <span
               v-if="searchResult.truncated"
+              :title="
+                searchResult.fairQuotaApplied
+                  ? '多切片命中数超过展示上限，已按水位线公平配额确保每个切片均保留代表性结果'
+                  : '命中数超过单次列表展示上限，可通过收窄时间段或关键字精准过滤'
+              "
               class="ml-1.5 rounded bg-amber-100 dark:bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
-              列表展示前 {{ searchResult.matches.length }} 行
+              {{
+                searchResult.fairQuotaApplied
+                  ? `跨切片均衡展示 ${searchResult.matches.length} 行`
+                  : `列表展示前 ${searchResult.matches.length} 行`
+              }}
             </span>
           </span>
           <span v-else-if="contextResult && browseMode">
@@ -2289,8 +2463,39 @@ onBeforeUnmount(() => {
           v-if="searchResult && searchResult.matches.length > 0"
           class="flex items-center gap-1.5"
         >
-          <button
+          <!-- Dual View Toggle: Grouped vs Timeline -->
+          <div
             v-if="showFileGroups"
+            class="inline-flex rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5 text-[10px]"
+          >
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 font-medium transition"
+              :class="
+                searchViewMode === 'grouped'
+                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              "
+              @click="searchViewMode = 'grouped'"
+            >
+              按文件分组
+            </button>
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 font-medium transition"
+              :class="
+                searchViewMode === 'timeline'
+                  ? 'bg-white text-sky-700 shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              "
+              @click="searchViewMode = 'timeline'"
+            >
+              按时间线合并
+            </button>
+          </div>
+
+          <button
+            v-if="showFileGroups && searchViewMode === 'grouped'"
             type="button"
             class="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
             @click="toggleAllGroupsCollapse"
@@ -2385,8 +2590,73 @@ onBeforeUnmount(() => {
           class="shrink-0 overflow-auto bg-white dark:bg-slate-950 focus:outline-none"
           @keydown="handleListKeydown"
         >
+          <!-- Unified Chronological Timeline View (Multi-Slice) -->
+          <div
+            v-if="showFileGroups && searchViewMode === 'timeline'"
+            class="min-w-max divide-y divide-slate-100 dark:divide-slate-900"
+          >
+            <div
+              v-for="row in timelineMatches"
+              :key="`tl-${row.flatIndex}-${row.match.lineNumber}`"
+              :data-match-idx="row.flatIndex"
+              role="button"
+              class="group/row flex cursor-pointer items-baseline px-3 py-1 font-mono text-[11px] leading-5 transition-colors whitespace-nowrap"
+              :class="
+                row.flatIndex === selectedMatchIdx
+                  ? 'bg-sky-100/90 text-slate-950 dark:bg-sky-500/20 dark:text-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-900'
+              "
+              @click="selectMatch(row.flatIndex)"
+            >
+              <span
+                class="sticky left-0 z-10 -ml-3 flex shrink-0 select-none items-center gap-1.5 pl-3 pr-2.5 transition-colors"
+                :class="
+                  row.flatIndex === selectedMatchIdx
+                    ? 'bg-sky-100 dark:bg-[#07263f]'
+                    : 'bg-white group-hover/row:bg-slate-100 dark:bg-slate-950 dark:group-hover/row:bg-slate-900'
+                "
+              >
+                <span
+                  class="inline-flex max-w-[136px] items-center gap-1 truncate rounded border px-1.5 py-0 text-[10px] font-medium"
+                  :class="filePillClass(row.colorIndex)"
+                  :title="row.match.filePath || row.fileName"
+                >
+                  <span
+                    class="h-1.5 w-1.5 shrink-0 rounded-full"
+                    :class="fileDotClass(row.colorIndex)"
+                  />
+                  <span class="truncate">{{ row.shortLabel }}</span>
+                </span>
+                <span
+                  class="w-[56px] text-right font-semibold"
+                  :class="
+                    row.flatIndex === selectedMatchIdx
+                      ? 'text-sky-700 dark:text-sky-300'
+                      : 'text-slate-400 dark:text-slate-500'
+                  "
+                >
+                  L{{ row.match.lineNumber }}:
+                </span>
+              </span>
+              <span>
+                <template
+                  v-for="(seg, sIdx) in buildSegments(row.match.content, row.match.ranges)"
+                  :key="sIdx"
+                >
+                  <mark
+                    v-if="seg.highlight"
+                    class="rounded-sm px-0.5 font-medium"
+                    :class="highlightClass(seg.colorIndex)"
+                    >{{ seg.text }}</mark
+                  >
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </span>
+            </div>
+          </div>
+
           <!-- Grouped by File Order -->
-          <div v-if="showFileGroups" class="min-w-max divide-y divide-slate-200 dark:divide-slate-800">
+          <div v-else-if="showFileGroups" class="min-w-max divide-y divide-slate-200 dark:divide-slate-800">
             <div v-for="group in groupedMatches" :key="group.key">
               <!-- Sticky File Group Header -->
               <div
@@ -2843,6 +3113,23 @@ onBeforeUnmount(() => {
               向上加载更多 60 行
             </button>
           </div>
+          <div
+            v-else-if="adjacentSlices.prev"
+            class="border-b border-slate-200 dark:border-slate-800 bg-indigo-50/70 dark:bg-indigo-500/10 px-4 py-1.5 text-center"
+          >
+            <button
+              type="button"
+              :disabled="contextLoading"
+              class="inline-flex max-w-full items-center gap-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:underline disabled:opacity-50"
+              :title="`跳转到上一切片尾部：${adjacentSlices.prev.fileName}`"
+              @click="jumpToAdjacentSlice(adjacentSlices.prev, 'end')"
+            >
+              <ArrowUp class="h-3 w-3 shrink-0" />
+              <span class="truncate">
+                已达切片顶部 · 衔接上一切片尾部：{{ adjacentSlices.prev.fileName }}
+              </span>
+            </button>
+          </div>
 
           <div class="py-1" :class="wordWrap ? 'w-full' : 'min-w-max'">
             <div
@@ -2934,6 +3221,23 @@ onBeforeUnmount(() => {
             >
               <ArrowDown class="h-3 w-3" />
               向下加载更多 {{ browseMode ? BROWSE_PAGE_SIZE : 60 }} 行
+            </button>
+          </div>
+          <div
+            v-else-if="adjacentSlices.next"
+            class="border-t border-slate-200 dark:border-slate-800 bg-indigo-50/70 dark:bg-indigo-500/10 px-4 py-1.5 text-center"
+          >
+            <button
+              type="button"
+              :disabled="contextLoading"
+              class="inline-flex max-w-full items-center gap-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:underline disabled:opacity-50"
+              :title="`跳转到下一切片开头：${adjacentSlices.next.fileName}`"
+              @click="jumpToAdjacentSlice(adjacentSlices.next, 'start')"
+            >
+              <ArrowDown class="h-3 w-3 shrink-0" />
+              <span class="truncate">
+                已达切片末尾 · 衔接下一切片开头：{{ adjacentSlices.next.fileName }}
+              </span>
             </button>
           </div>
         </div>

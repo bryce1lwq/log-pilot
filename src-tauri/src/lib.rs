@@ -4,6 +4,7 @@ mod demo_data;
 mod llm_client;
 mod log_parser;
 mod log_searcher;
+mod log_source;
 mod models;
 mod sanitizer;
 mod soft_error;
@@ -12,8 +13,8 @@ mod store;
 use models::{
     AiSearchFilterResult, AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster,
     ExportLogResult, FileLineTarget, LlmModelsResult, LlmTestResult, LogContextResult,
-    LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent, SoftErrorAnalysisSummary,
-    StreamChunkEvent, TraceTimelineSummary,
+    LogScanResult, LogSearchResult, PreparedContext, ResolvedLogInputsResult, ScanProgressEvent,
+    SoftErrorAnalysisSummary, StreamChunkEvent, TraceTimelineSummary,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -35,6 +36,13 @@ fn load_config(app: AppHandle) -> Result<AppConfig, String> {
 fn save_config(app: AppHandle, config: AppConfig) -> Result<(), String> {
     let dir = get_app_dir(&app)?;
     store::save_config(&dir, &config)
+}
+
+#[tauri::command]
+async fn resolve_log_inputs(paths: Vec<String>) -> Result<ResolvedLogInputsResult, String> {
+    tokio::task::spawn_blocking(move || log_source::resolve_log_inputs(&paths))
+        .await
+        .map_err(|e| format!("解析导入文件列表任务异常终止: {e}"))?
 }
 
 #[tauri::command]
@@ -532,6 +540,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
+            resolve_log_inputs,
             scan_log_file,
             parse_pasted_log,
             search_log_keywords,

@@ -142,6 +142,48 @@ pub struct LogScanResult {
     pub elapsed_ms: u128,
     pub total_error_events: usize,
     pub clusters: Vec<ErrorCluster>,
+    #[serde(default)]
+    pub compressed_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub first_timestamp: Option<String>,
+    #[serde(default)]
+    pub last_timestamp: Option<String>,
+    #[serde(default)]
+    pub truncated_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedLogEntry {
+    pub locator: String,
+    pub display_name: String,
+    pub raw_entry_name: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub group_kind: Option<String>,
+    #[serde(default)]
+    pub compression: Option<String>,
+    pub source_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedLogEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedLogInputsResult {
+    pub entries: Vec<ResolvedLogEntry>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedLogEntry>,
+    #[serde(default)]
+    pub truncated_by_limit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +338,8 @@ pub struct LogSearchMatch {
     pub file_path: Option<String>,
     #[serde(default)]
     pub file_name: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +359,8 @@ pub struct LogSearchResult {
     pub truncated: bool,
     pub elapsed_ms: u128,
     pub matches: Vec<LogSearchMatch>,
+    #[serde(default)]
+    pub fair_quota_applied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

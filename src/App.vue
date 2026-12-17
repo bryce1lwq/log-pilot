@@ -35,10 +35,12 @@ import {
   listLlmModels,
   loadConfig,
   parsePastedLog,
+  pickLogDirectory,
   pickLogFiles,
   prepareDiagnosisContext,
   prepareSoftErrorSummaryFromClusters,
   prepareTraceTimeline,
+  resolveLogInputs,
   saveCase,
   saveConfig,
   scanLogFile,
@@ -271,9 +273,16 @@ function normalizePathKey(path: string): string {
   return isWindows ? trimmed.toLowerCase() : trimmed;
 }
 
+const GROUP_SCOPE_PREFIX = "group:";
+
 const scopedLogSources = computed<LogSourceEntry[]>(() => {
   if (logSources.value.length === 0) return [];
   if (activeScope.value === "all") return logSources.value;
+  if (activeScope.value.startsWith(GROUP_SCOPE_PREFIX)) {
+    const gid = activeScope.value.slice(GROUP_SCOPE_PREFIX.length);
+    const matched = logSources.value.filter((s) => s.groupId === gid);
+    return matched.length > 0 ? matched : logSources.value;
+  }
   const found = logSources.value.find((s) => s.id === activeScope.value);
   return found ? [found] : logSources.value;
 });
@@ -350,8 +359,12 @@ const scanResult = computed<LogScanResult | null>(() => {
     return b.lastSeen.localeCompare(a.lastSeen);
   });
 
+  const scopeLabel = activeScope.value.startsWith(GROUP_SCOPE_PREFIX)
+    ? `${sources[0]?.groupName || "归档分组"} (${sources.length} 切片)`
+    : `全部文件 (${sources.length})`;
+
   return {
-    fileName: `全部文件 (${sources.length})`,
+    fileName: scopeLabel,
     fileSizeBytes,
     totalLines,
     elapsedMs,
@@ -594,38 +607,85 @@ async function handlePickFile() {
   }
 }
 
+async function handlePickFolder() {
+  const dir = await pickLogDirectory();
+  if (dir) {
+    await handleAppendLogFiles([dir]);
+  }
+}
+
+function compareTimestampAwareSliceOrder(a: LogSourceEntry, b: LogSourceEntry): number {
+  const tsA = a.scanResult.firstTimestamp ?? "";
+  const tsB = b.scanResult.firstTimestamp ?? "";
+  const validA = TS_PREFIX_RE.test(tsA);
+  const validB = TS_PREFIX_RE.test(tsB);
+  if (validA && validB && tsA !== tsB) {
+    return tsA < tsB ? -1 : 1;
+  }
+  return 0;
+}
+
 async function handleAppendLogFiles(rawPaths: string[]) {
+  const cleanRaw = rawPaths.map((p) => p.trim()).filter(Boolean);
+  if (cleanRaw.length === 0) return;
+
+  const hadFilesBefore = logSources.value.length > 0;
+  scanning.value = true;
+  scanningLabel.value = "正在识别并流式展开日志 / 压缩包 / 目录...";
+  scanProgress.value = null;
+
+  let resolvedEntries = [] as Awaited<ReturnType<typeof resolveLogInputs>>["entries"];
+  let skippedEntries = [] as Awaited<ReturnType<typeof resolveLogInputs>>["skipped"];
+  let truncatedByLimit = false;
+
+  try {
+    const resolved = await resolveLogInputs(cleanRaw);
+    resolvedEntries = resolved.entries;
+    skippedEntries = resolved.skipped ?? [];
+    truncatedByLimit = Boolean(resolved.truncatedByLimit);
+  } catch (err) {
+    scanning.value = false;
+    scanningLabel.value = null;
+    showToast(`展开日志文件失败：${String(err)}`);
+    return;
+  }
+
   const existingKeys = new Set(
     logSources.value
       .filter((s) => s.filePath)
       .map((s) => normalizePathKey(s.filePath!))
   );
   const batchSeen = new Set<string>();
-  const uniquePaths: string[] = [];
+  const uniqueEntries: typeof resolvedEntries = [];
   let skippedDup = 0;
 
-  for (const raw of rawPaths) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const key = normalizePathKey(trimmed);
+  for (const entry of resolvedEntries) {
+    const locator = entry.locator.trim();
+    if (!locator) continue;
+    const key = normalizePathKey(locator);
     if (existingKeys.has(key) || batchSeen.has(key)) {
       skippedDup += 1;
       continue;
     }
     batchSeen.add(key);
-    uniquePaths.push(trimmed);
+    uniqueEntries.push(entry);
   }
 
-  if (uniquePaths.length === 0) {
+  if (uniqueEntries.length === 0) {
+    scanning.value = false;
+    scanningLabel.value = null;
     if (skippedDup > 0) {
-      showToast("所选日志文件已在当前列表中（已自动去重）");
+      showToast("所选日志切片已在当前列表中（已自动去重）");
+    } else if (skippedEntries.length > 0) {
+      showToast(
+        `未找到可解析的日志条目（已跳过 ${skippedEntries.length} 项：${skippedEntries[0].reason}）`
+      );
+    } else {
+      showToast("所选路径或压缩包中未发现可解析的日志文件");
     }
     return;
   }
 
-  const hadFilesBefore = logSources.value.length > 0;
-  scanning.value = true;
-  scanProgress.value = null;
   triageMarkdown.value = "";
   triageError.value = null;
   triageAnalyzing.value = false;
@@ -637,43 +697,75 @@ async function handleAppendLogFiles(rawPaths: string[]) {
 
   const addedEntries: LogSourceEntry[] = [];
   const failedNames: string[] = [];
+  let truncatedWarningCount = 0;
 
   try {
-    for (let i = 0; i < uniquePaths.length; i++) {
-      const filePath = uniquePaths[i];
-      const baseName = extractFileBaseName(filePath);
+    for (let i = 0; i < uniqueEntries.length; i++) {
+      const entry = uniqueEntries[i];
+      const baseName = entry.displayName || extractFileBaseName(entry.locator);
+      const compTag = entry.compression ? ` [${entry.compression.toUpperCase()}]` : "";
       scanningLabel.value =
-        uniquePaths.length > 1
-          ? `正在流式解析 (${i + 1}/${uniquePaths.length})：${baseName}`
-          : `正在流式解析：${baseName}`;
+        uniqueEntries.length > 1
+          ? `正在流式解析 (${i + 1}/${uniqueEntries.length})：${baseName}${compTag}`
+          : `正在流式解析：${baseName}${compTag}`;
       scanProgress.value = null;
       try {
         const res = await scanLogFile(
-          filePath,
+          entry.locator,
           effectivePackagePrefix.value,
           config.value.maxClusters,
           (evt) => {
             scanProgress.value = evt;
           }
         );
+        if (res.truncatedWarning) {
+          truncatedWarningCount += 1;
+        }
         const seq = nextSourceSeq++;
         addedEntries.push({
           id: `file_${Date.now()}_${seq}`,
           kind: "file",
-          filePath,
+          filePath: entry.locator,
           rawText: null,
-          fileName: res.fileName || baseName,
+          fileName: entry.displayName || res.fileName || baseName,
           colorIndex: seq,
           scanResult: res,
+          groupId: entry.groupId ?? null,
+          groupName: entry.groupName ?? null,
+          groupKind: entry.groupKind ?? null,
+          compression: entry.compression ?? null,
+          truncatedWarning: res.truncatedWarning ?? null,
         });
       } catch (err) {
-        console.error(`scan failed for ${filePath}:`, err);
+        console.error(`scan failed for ${entry.locator}:`, err);
         failedNames.push(`${baseName}（${String(err)}）`);
       }
     }
 
     if (addedEntries.length > 0) {
-      logSources.value = [...logSources.value, ...addedEntries];
+      // Preserve natural order from backend, refining slices within the same group by actual firstTimestamp when present
+      const byGroup = new Map<string, LogSourceEntry[]>();
+      const orderedAdded: LogSourceEntry[] = [];
+      for (const item of addedEntries) {
+        if (item.groupId) {
+          const list = byGroup.get(item.groupId) ?? [];
+          list.push(item);
+          byGroup.set(item.groupId, list);
+        }
+      }
+      const emittedGroups = new Set<string>();
+      for (const item of addedEntries) {
+        if (!item.groupId) {
+          orderedAdded.push(item);
+        } else if (!emittedGroups.has(item.groupId)) {
+          emittedGroups.add(item.groupId);
+          const groupItems = byGroup.get(item.groupId) ?? [];
+          groupItems.sort(compareTimestampAwareSliceOrder);
+          orderedAdded.push(...groupItems);
+        }
+      }
+
+      logSources.value = [...logSources.value, ...orderedAdded];
       activeScope.value = "all";
 
       const merged = scanResult.value;
@@ -685,13 +777,23 @@ async function handleAppendLogFiles(rawPaths: string[]) {
         }
       }
 
+      const hints: string[] = [];
+      if (skippedDup > 0) hints.push(`跳过 ${skippedDup} 个重复切片`);
+      if (skippedEntries.length > 0) hints.push(`忽略 ${skippedEntries.length} 个非日志/异常条目`);
+      if (truncatedByLimit) hints.push("已达单批 100 切片上限");
+      if (truncatedWarningCount > 0) {
+        hints.push(`${truncatedWarningCount} 个切片尾部截断已容错保留`);
+      }
+      const hintSuffix = hints.length > 0 ? `（${hints.join("，")}）` : "";
+
       if (hadFilesBefore) {
-        const dupHint = skippedDup > 0 ? `，已跳过 ${skippedDup} 个重复文件` : "";
         showToast(
-          `已追加 ${addedEntries.length} 个日志文件（当前共 ${logSources.value.length} 个${dupHint}）`
+          `已追加 ${orderedAdded.length} 个日志切片，当前共 ${logSources.value.length} 个${hintSuffix}`
         );
-      } else if (addedEntries.length > 1) {
-        showToast(`已导入 ${addedEntries.length} 个日志文件，已自动合并异常聚类`);
+      } else if (orderedAdded.length > 1) {
+        showToast(`已流式导入 ${orderedAdded.length} 个日志切片并自动排序合并${hintSuffix}`);
+      } else if (hintSuffix) {
+        showToast(`已导入 ${orderedAdded[0].fileName}${hintSuffix}`);
       }
     }
 
@@ -766,6 +868,46 @@ function handleRemoveLogSource(sourceId: string) {
   if (target) {
     showToast(`已移除 ${target.fileName}`);
   }
+}
+
+function handleRemoveLogGroup(groupId: string) {
+  const removed = logSources.value.filter((s) => s.groupId === groupId);
+  if (removed.length === 0) return;
+  const groupName = removed[0].groupName || "归档分组";
+  const removedIds = new Set(removed.map((s) => s.id));
+  logSources.value = logSources.value.filter((s) => s.groupId !== groupId);
+  if (
+    activeScope.value === `${GROUP_SCOPE_PREFIX}${groupId}` ||
+    removedIds.has(activeScope.value)
+  ) {
+    activeScope.value = "all";
+  }
+  triageMarkdown.value = "";
+  triageError.value = null;
+  softSummaryData.value = null;
+  softSummaryMarkdown.value = "";
+  softSummaryError.value = null;
+  softSummarySourceKey.value = "";
+  if (logSources.value.length === 0) {
+    selectedCluster.value = null;
+    preparedContext.value = null;
+    markdownReport.value = "";
+    sqlGuard.value = null;
+    followupTurns.value = [];
+  } else if (scanResult.value && scanResult.value.clusters.length > 0) {
+    const stillExists =
+      selectedCluster.value &&
+      scanResult.value.clusters.find(
+        (c) => c.fingerprint === selectedCluster.value!.fingerprint
+      );
+    if (!stillExists) {
+      selectedCluster.value = scanResult.value.clusters[0];
+      if (workspaceMode.value === "diagnosis") {
+        void prepareClusterSelection(scanResult.value.clusters[0]);
+      }
+    }
+  }
+  showToast(`已移除 ${groupName}（共 ${removed.length} 个切片）`);
 }
 
 function handleClearAllLogSources() {
@@ -1642,6 +1784,7 @@ async function handleDeleteCase(caseId: string) {
           :dragging="dragging"
           :has-files="logSources.length > 0"
           @pick-file="handlePickFile"
+          @pick-folder="handlePickFolder"
           @parse-paste="handleParsePaste"
           @load-demo="handleLoadDemo"
         />
@@ -1658,6 +1801,7 @@ async function handleDeleteCase(caseId: string) {
           @global-triage="handleOpenGlobalTriage"
           @select-scope="handleSelectScope"
           @remove-source="handleRemoveLogSource"
+          @remove-group="handleRemoveLogGroup"
           @clear-all-sources="handleClearAllLogSources"
         />
       </aside>

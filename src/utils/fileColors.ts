@@ -25,7 +25,24 @@ export function filePillClass(colorIndex: number): string {
 }
 
 export function extractFileBaseName(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
+  const virtualTail = path.includes("!/")
+    ? path.slice(path.lastIndexOf("!/") + 2)
+    : path;
+  const normalized = virtualTail.replace(/\\/g, "/");
   const idx = normalized.lastIndexOf("/");
-  return idx >= 0 ? normalized.slice(idx + 1) : path;
+  return idx >= 0 ? normalized.slice(idx + 1) : virtualTail;
+}
+
+export function formatCompressionBadge(compression?: string | null): string | null {
+  if (!compression) return null;
+  const parts = compression
+    .split("+")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean)
+    .map((p) => {
+      if (p === "tar.gz" || p === "tgz") return "TGZ";
+      return p.toUpperCase();
+    });
+  if (parts.length === 0) return null;
+  return parts.join("→");
 }

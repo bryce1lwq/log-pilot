@@ -71,6 +71,33 @@ export interface LogSourceEntry {
   fileName: string;
   colorIndex: number;
   scanResult: LogScanResult;
+  groupId?: string | null;
+  groupName?: string | null;
+  groupKind?: "zip" | "targz" | "tar" | "dir" | string | null;
+  compression?: string | null;
+  truncatedWarning?: string | null;
+}
+
+export interface ResolvedLogEntry {
+  locator: string;
+  displayName: string;
+  rawEntryName: string;
+  groupId?: string | null;
+  groupName?: string | null;
+  groupKind?: "zip" | "targz" | "tar" | "dir" | string | null;
+  compression?: string | null;
+  sourceSizeBytes: number;
+}
+
+export interface SkippedLogEntry {
+  path: string;
+  reason: string;
+}
+
+export interface ResolvedLogInputsResult {
+  entries: ResolvedLogEntry[];
+  skipped: SkippedLogEntry[];
+  truncatedByLimit: boolean;
 }
 
 export interface FileLineTarget {
@@ -85,6 +112,10 @@ export interface LogScanResult {
   elapsedMs: number;
   totalErrorEvents: number;
   clusters: ErrorCluster[];
+  compressedSizeBytes?: number | null;
+  firstTimestamp?: string | null;
+  lastTimestamp?: string | null;
+  truncatedWarning?: string | null;
 }
 
 export interface ScanProgressEvent {
@@ -202,6 +233,7 @@ export interface LogSearchMatch {
   ranges: HighlightSpan[];
   filePath?: string | null;
   fileName?: string | null;
+  timestamp?: string | null;
 }
 
 export interface LogSearchResult {
@@ -212,6 +244,7 @@ export interface LogSearchResult {
   truncated: boolean;
   elapsedMs: number;
   matches: LogSearchMatch[];
+  fairQuotaApplied?: boolean;
 }
 
 export interface LogContextLine {

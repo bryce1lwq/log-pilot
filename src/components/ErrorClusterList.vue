@@ -13,10 +13,17 @@ import {
   X,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   Files,
+  Archive,
+  FolderOpen,
 } from "lucide-vue-next";
 import type { ErrorCluster, LogScanResult, LogSourceEntry } from "../types";
-import { fileDotClass, filePillClass } from "../utils/fileColors";
+import {
+  fileDotClass,
+  filePillClass,
+  formatCompressionBadge,
+} from "../utils/fileColors";
 
 const props = defineProps<{
   scanResult: LogScanResult | null;
@@ -33,12 +40,103 @@ const emit = defineEmits<{
   (e: "global-triage"): void;
   (e: "select-scope", scope: string): void;
   (e: "remove-source", sourceId: string): void;
+  (e: "remove-group", groupId: string): void;
   (e: "clear-all-sources"): void;
 }>();
 
 const fileListExpanded = ref(true);
+const collapsedArchiveGroups = ref<Set<string>>(new Set());
+
+interface SourceDisplayGroup {
+  type: "group";
+  groupId: string;
+  groupName: string;
+  groupKind: string;
+  items: LogSourceEntry[];
+  sizeBytes: number;
+  totalLines: number;
+  totalErrors: number;
+}
+
+interface SourceDisplayStandalone {
+  type: "standalone";
+  item: LogSourceEntry;
+}
+
+type SourceDisplayNode = SourceDisplayGroup | SourceDisplayStandalone;
 
 const isMultiFile = computed(() => (props.logSources?.length ?? 0) > 1);
+
+const hasArchiveGroups = computed(() =>
+  (props.logSources ?? []).some((s) => Boolean(s.groupId))
+);
+
+const showSourceManager = computed(
+  () => isMultiFile.value || hasArchiveGroups.value
+);
+
+const groupedSourceNodes = computed<SourceDisplayNode[]>(() => {
+  const list = props.logSources ?? [];
+  const nodes: SourceDisplayNode[] = [];
+  const groupMap = new Map<string, SourceDisplayGroup>();
+
+  for (const src of list) {
+    if (src.groupId) {
+      let grp = groupMap.get(src.groupId);
+      if (!grp) {
+        grp = {
+          type: "group",
+          groupId: src.groupId,
+          groupName: src.groupName || "归档分组",
+          groupKind: src.groupKind || "zip",
+          items: [],
+          sizeBytes: 0,
+          totalLines: 0,
+          totalErrors: 0,
+        };
+        groupMap.set(src.groupId, grp);
+        nodes.push(grp);
+      }
+      grp.items.push(src);
+      grp.sizeBytes += src.scanResult.fileSizeBytes;
+      grp.totalLines += src.scanResult.totalLines;
+      grp.totalErrors += src.scanResult.totalErrorEvents;
+    } else {
+      nodes.push({ type: "standalone", item: src });
+    }
+  }
+  return nodes;
+});
+
+function toggleArchiveGroupCollapse(groupId: string) {
+  const next = new Set(collapsedArchiveGroups.value);
+  if (next.has(groupId)) {
+    next.delete(groupId);
+  } else {
+    next.add(groupId);
+  }
+  collapsedArchiveGroups.value = next;
+}
+
+function groupBadgeLabel(kind: string): string {
+  switch (kind) {
+    case "zip":
+      return "ZIP";
+    case "targz":
+      return "TGZ";
+    case "tar":
+      return "TAR";
+    case "dir":
+      return "DIR";
+    default:
+      return kind.toUpperCase();
+  }
+}
+
+const singleSource = computed<LogSourceEntry | null>(() => {
+  const list = props.logSources ?? [];
+  return list.length === 1 ? list[0] : null;
+});
 
 const totalSummary = computed(() => {
   const list = props.logSources ?? [];
@@ -171,9 +269,9 @@ function formatSize(bytes: number): string {
 
 <template>
   <div class="flex flex-1 flex-col overflow-hidden">
-    <!-- Multi-file Workspace Switcher (shown when >= 2 files imported) -->
+    <!-- Multi-file / Archive Workspace Switcher -->
     <div
-      v-if="isMultiFile && logSources"
+      v-if="showSourceManager && logSources && logSources.length > 0"
       class="mb-2.5 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/80 text-[11px]"
     >
       <div
@@ -211,6 +309,7 @@ function formatSize(bytes: number): string {
       <div class="p-1.5 space-y-1">
         <!-- Scope: All Files (Merged) -->
         <button
+          v-if="logSources.length > 1"
           type="button"
           class="flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition"
           :class="
@@ -243,59 +342,219 @@ function formatSize(bytes: number): string {
           </span>
         </button>
 
-        <!-- Individual File Entries -->
+        <!-- Grouped Archive/Folder & Standalone File Entries -->
         <div
           v-if="fileListExpanded"
-          class="max-h-36 space-y-0.5 overflow-y-auto pr-0.5"
+          class="max-h-48 space-y-1 overflow-y-auto pr-0.5"
         >
-          <div
-            v-for="src in logSources"
-            :key="src.id"
-            class="group flex items-center justify-between gap-1 rounded-lg border px-2 py-1 transition"
-            :class="
-              activeScope === src.id
-                ? 'border-sky-500/70 bg-sky-50 dark:bg-sky-500/15'
-                : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/70'
-            "
+          <template
+            v-for="node in groupedSourceNodes"
+            :key="node.type === 'group' ? `grp_${node.groupId}` : node.item.id"
           >
-            <button
-              type="button"
-              class="min-w-0 flex-1 text-left"
-              :title="src.filePath || src.fileName"
-              @click="emit('select-scope', src.id)"
+            <!-- Archive / Folder Group -->
+            <div
+              v-if="node.type === 'group'"
+              class="rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 overflow-hidden"
             >
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span
-                  class="h-2 w-2 shrink-0 rounded-full"
-                  :class="fileDotClass(src.colorIndex)"
-                />
-                <span
-                  class="truncate font-medium text-slate-800 dark:text-slate-200"
-                >
-                  {{ src.fileName }}
-                </span>
-              </div>
               <div
-                class="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono text-[10px] text-slate-500 dark:text-slate-400"
+                class="group flex items-center justify-between gap-1 px-2 py-1 transition"
+                :class="
+                  activeScope === `group:${node.groupId}`
+                    ? 'bg-sky-50 dark:bg-sky-500/15'
+                    : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/60'
+                "
               >
-                <span>{{ formatSize(src.scanResult.fileSizeBytes) }}</span>
-                <span>·</span>
-                <span>{{ src.scanResult.totalLines.toLocaleString() }} 行</span>
-                <span>·</span>
-                <span class="text-rose-600 dark:text-rose-400">
-                  {{ src.scanResult.totalErrorEvents }} 错
-                </span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  :title="collapsedArchiveGroups.has(node.groupId) ? '展开切片' : '折叠切片'"
+                  @click.stop="toggleArchiveGroupCollapse(node.groupId)"
+                >
+                  <ChevronRight
+                    v-if="collapsedArchiveGroups.has(node.groupId)"
+                    class="h-3 w-3"
+                  />
+                  <ChevronDown v-else class="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  class="min-w-0 flex-1 text-left"
+                  :title="`切换至整包范围：${node.groupName}`"
+                  @click="emit('select-scope', `group:${node.groupId}`)"
+                >
+                  <div class="flex items-center gap-1 min-w-0">
+                    <FolderOpen
+                      v-if="node.groupKind === 'dir'"
+                      class="h-3 w-3 shrink-0 text-amber-500"
+                    />
+                    <Archive
+                      v-else
+                      class="h-3 w-3 shrink-0 text-indigo-500 dark:text-indigo-400"
+                    />
+                    <span
+                      class="truncate font-semibold text-slate-800 dark:text-slate-100"
+                    >
+                      {{ node.groupName }}
+                    </span>
+                    <span
+                      class="shrink-0 rounded bg-indigo-100/90 dark:bg-indigo-500/20 px-1 py-0.2 font-mono text-[9px] font-semibold text-indigo-700 dark:text-indigo-300"
+                    >
+                      {{ groupBadgeLabel(node.groupKind) }}·{{ node.items.length }}
+                    </span>
+                  </div>
+                  <div
+                    class="mt-0.5 flex items-center gap-1.5 pl-4 font-mono text-[10px] text-slate-500 dark:text-slate-400"
+                  >
+                    <span>{{ formatSize(node.sizeBytes) }}</span>
+                    <span>·</span>
+                    <span>{{ node.totalLines.toLocaleString() }} 行</span>
+                    <span>·</span>
+                    <span class="text-rose-600 dark:text-rose-400">
+                      {{ node.totalErrors }} 错
+                    </span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  title="移除整个压缩包/目录及其全部切片"
+                  class="shrink-0 rounded p-0.5 text-slate-400 opacity-70 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 group-hover:opacity-100"
+                  @click.stop="emit('remove-group', node.groupId)"
+                >
+                  <X class="h-3 w-3" />
+                </button>
               </div>
-            </button>
-            <button
-              type="button"
-              title="从列表中移除此文件"
-              class="shrink-0 rounded p-0.5 text-slate-400 opacity-70 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 group-hover:opacity-100"
-              @click.stop="emit('remove-source', src.id)"
+
+              <!-- Slices inside archive/folder -->
+              <div
+                v-if="!collapsedArchiveGroups.has(node.groupId)"
+                class="border-t border-slate-200/70 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-900/40 px-1.5 py-1 space-y-0.5"
+              >
+                <div
+                  v-for="src in node.items"
+                  :key="src.id"
+                  class="group flex items-center justify-between gap-1 rounded-md border px-2 py-1 transition"
+                  :class="
+                    activeScope === src.id
+                      ? 'border-sky-500/70 bg-sky-50 dark:bg-sky-500/15'
+                      : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                  "
+                >
+                  <button
+                    type="button"
+                    class="min-w-0 flex-1 text-left"
+                    :title="src.filePath || src.fileName"
+                    @click="emit('select-scope', src.id)"
+                  >
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span
+                        class="h-2 w-2 shrink-0 rounded-full"
+                        :class="fileDotClass(src.colorIndex)"
+                      />
+                      <span
+                        class="truncate font-medium text-slate-800 dark:text-slate-200"
+                      >
+                        {{ src.fileName }}
+                      </span>
+                      <span
+                        v-if="formatCompressionBadge(src.compression)"
+                        class="shrink-0 rounded bg-slate-200/90 dark:bg-slate-800 px-1 font-mono text-[9px] text-slate-600 dark:text-slate-300"
+                      >
+                        {{ formatCompressionBadge(src.compression) }}
+                      </span>
+                      <span
+                        v-if="src.truncatedWarning"
+                        :title="src.truncatedWarning"
+                        class="shrink-0 text-amber-500 dark:text-amber-400"
+                      >
+                        <AlertTriangle class="h-3 w-3" />
+                      </span>
+                    </div>
+                    <div
+                      class="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono text-[10px] text-slate-500 dark:text-slate-400"
+                    >
+                      <span>{{ formatSize(src.scanResult.fileSizeBytes) }}</span>
+                      <span>·</span>
+                      <span>{{ src.scanResult.totalLines.toLocaleString() }} 行</span>
+                      <span>·</span>
+                      <span class="text-rose-600 dark:text-rose-400">
+                        {{ src.scanResult.totalErrorEvents }} 错
+                      </span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    title="移除此切片"
+                    class="shrink-0 rounded p-0.5 text-slate-400 opacity-70 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 group-hover:opacity-100"
+                    @click.stop="emit('remove-source', src.id)"
+                  >
+                    <X class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Standalone File Entry -->
+            <div
+              v-else
+              class="group flex items-center justify-between gap-1 rounded-lg border px-2 py-1 transition"
+              :class="
+                activeScope === node.item.id
+                  ? 'border-sky-500/70 bg-sky-50 dark:bg-sky-500/15'
+                  : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/70'
+              "
             >
-              <X class="h-3 w-3" />
-            </button>
-          </div>
+              <button
+                type="button"
+                class="min-w-0 flex-1 text-left"
+                :title="node.item.filePath || node.item.fileName"
+                @click="emit('select-scope', node.item.id)"
+              >
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span
+                    class="h-2 w-2 shrink-0 rounded-full"
+                    :class="fileDotClass(node.item.colorIndex)"
+                  />
+                  <span
+                    class="truncate font-medium text-slate-800 dark:text-slate-200"
+                  >
+                    {{ node.item.fileName }}
+                  </span>
+                  <span
+                    v-if="formatCompressionBadge(node.item.compression)"
+                    class="shrink-0 rounded bg-indigo-100/90 dark:bg-indigo-500/20 px-1 font-mono text-[9px] text-indigo-700 dark:text-indigo-300"
+                  >
+                    {{ formatCompressionBadge(node.item.compression) }}
+                  </span>
+                  <span
+                    v-if="node.item.truncatedWarning"
+                    :title="node.item.truncatedWarning"
+                    class="shrink-0 text-amber-500 dark:text-amber-400"
+                  >
+                    <AlertTriangle class="h-3 w-3" />
+                  </span>
+                </div>
+                <div
+                  class="mt-0.5 flex items-center gap-1.5 pl-3.5 font-mono text-[10px] text-slate-500 dark:text-slate-400"
+                >
+                  <span>{{ formatSize(node.item.scanResult.fileSizeBytes) }}</span>
+                  <span>·</span>
+                  <span>{{ node.item.scanResult.totalLines.toLocaleString() }} 行</span>
+                  <span>·</span>
+                  <span class="text-rose-600 dark:text-rose-400">
+                    {{ node.item.scanResult.totalErrorEvents }} 错
+                  </span>
+                </div>
+              </button>
+              <button
+                type="button"
+                title="从列表中移除此文件"
+                class="shrink-0 rounded p-0.5 text-slate-400 opacity-70 transition hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 group-hover:opacity-100"
+                @click.stop="emit('remove-source', node.item.id)"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </div>
+          </template>
         </div>
       </div>
 
@@ -332,9 +591,24 @@ function formatSize(bytes: number): string {
       class="mb-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 px-3 py-2 text-[11px]"
     >
       <div class="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
-        <span class="min-w-0 flex-1 truncate font-medium" :title="scanResult.fileName">
-          {{ scanResult.fileName }}
-        </span>
+        <div class="flex min-w-0 flex-1 items-center gap-1.5">
+          <span class="truncate font-medium" :title="scanResult.fileName">
+            {{ scanResult.fileName }}
+          </span>
+          <span
+            v-if="singleSource && formatCompressionBadge(singleSource.compression)"
+            class="shrink-0 rounded bg-indigo-100/90 dark:bg-indigo-500/20 px-1 py-0.5 font-mono text-[9px] font-semibold text-indigo-700 dark:text-indigo-300"
+          >
+            {{ formatCompressionBadge(singleSource.compression) }}
+          </span>
+          <span
+            v-if="singleSource?.truncatedWarning || scanResult.truncatedWarning"
+            :title="singleSource?.truncatedWarning || scanResult.truncatedWarning || ''"
+            class="shrink-0 text-amber-500 dark:text-amber-400"
+          >
+            <AlertTriangle class="h-3.5 w-3.5" />
+          </span>
+        </div>
         <div class="flex shrink-0 items-center gap-1.5">
           <span
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300 font-mono"

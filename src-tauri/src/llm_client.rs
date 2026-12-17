@@ -2529,6 +2529,10 @@ DELETE FROM t_expense_bill WHERE id = 1;
             elapsed_ms: 420,
             total_error_events: 10,
             clusters: vec![cluster_with_phone],
+            compressed_size_bytes: None,
+            first_timestamp: None,
+            last_timestamp: None,
+            truncated_warning: None,
         };
         let (triage_sys, triage_user) = build_global_triage_prompt(&scan);
         assert!(triage_sys.contains("排查优先级分级"));

@@ -1,3 +1,4 @@
+use crate::log_source;
 use crate::models::{
     ExportLogResult, FileLineTarget, HighlightSpan, LogContextLine, LogContextResult,
     LogSearchMatch, LogSearchResult, SearchGroundingMeta, TraceTimelineSummary,
@@ -852,56 +853,60 @@ fn cap_display_line(line: &str) -> String {
     format!("{truncated}...")
 }
 
-/// Streams lines from a file in 512 KB chunks using SIMD `memchr`.
+/// Streams lines from a plain file or compressed/archived virtual locator in 512 KB chunks using SIMD `memchr`.
 /// Callback receives `(1-based line_number, cleaned_line_bytes)` and returns `Ok(false)` to stop early.
 fn stream_file_lines<F>(path: &Path, mut on_line: F) -> Result<(), String>
 where
     F: FnMut(usize, &[u8]) -> Result<bool, String>,
 {
-    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-    let mut chunk = vec![0u8; READ_BUF_SIZE];
-    let mut carry: Vec<u8> = Vec::with_capacity(4096);
-    let mut line_number = 0usize;
+    let locator = path.to_string_lossy();
+    let ((), _) = log_source::with_log_reader(&locator, |reader, _meta| {
+        let mut chunk = vec![0u8; READ_BUF_SIZE];
+        let mut carry: Vec<u8> = Vec::with_capacity(4096);
+        let mut line_number = 0usize;
 
-    loop {
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| format!("读取日志文件失败: {e}"))?;
-        if n == 0 {
-            if !carry.is_empty() {
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| format!("读取日志文件失败: {e}"))?;
+            if n == 0 {
+                if !carry.is_empty() {
+                    line_number += 1;
+                    let clean = strip_line_ending_and_bom(&carry, line_number == 1);
+                    let _ = on_line(line_number, clean)?;
+                    carry.clear();
+                }
+                break;
+            }
+
+            let buf = &chunk[..n];
+            let mut start = 0usize;
+
+            for pos in memchr::memchr_iter(b'\n', buf) {
                 line_number += 1;
-                let clean = strip_line_ending_and_bom(&carry, line_number == 1);
-                let _ = on_line(line_number, clean)?;
-                carry.clear();
+                let keep_going = if !carry.is_empty() {
+                    carry.extend_from_slice(&buf[start..=pos]);
+                    let clean = strip_line_ending_and_bom(&carry, line_number == 1);
+                    let res = on_line(line_number, clean)?;
+                    carry.clear();
+                    res
+                } else {
+                    let clean = strip_line_ending_and_bom(&buf[start..=pos], line_number == 1);
+                    on_line(line_number, clean)?
+                };
+                start = pos + 1;
+                if !keep_going {
+                    return Ok(());
+                }
             }
-            break;
-        }
 
-        let buf = &chunk[..n];
-        let mut start = 0usize;
-
-        for pos in memchr::memchr_iter(b'\n', buf) {
-            line_number += 1;
-            let keep_going = if !carry.is_empty() {
-                carry.extend_from_slice(&buf[start..=pos]);
-                let clean = strip_line_ending_and_bom(&carry, line_number == 1);
-                let res = on_line(line_number, clean)?;
-                carry.clear();
-                res
-            } else {
-                let clean = strip_line_ending_and_bom(&buf[start..=pos], line_number == 1);
-                on_line(line_number, clean)?
-            };
-            start = pos + 1;
-            if !keep_going {
-                return Ok(());
+            if start < n {
+                carry.extend_from_slice(&buf[start..n]);
             }
         }
 
-        if start < n {
-            carry.extend_from_slice(&buf[start..n]);
-        }
-    }
+        Ok(())
+    })?;
 
     Ok(())
 }
@@ -984,20 +989,20 @@ impl CompiledSearch {
         let needs_time = self.time_start.is_some() || self.time_end.is_some();
         let needs_header = self.matcher.is_none();
 
-        if needs_level || needs_time || needs_header {
-            let detected_ts = LineTimestamp::detect_bytes(line);
-            let is_header = detected_ts.is_some();
-            if let Some(ts) = detected_ts {
-                *inherited_ts = Some(ts);
-                if needs_level {
-                    *inherited_level = LogLevel::detect_bytes(line);
-                }
-            } else if needs_level {
-                if let Some(lvl) = LogLevel::detect_bytes(line) {
-                    *inherited_level = Some(lvl);
-                }
+        let detected_ts = LineTimestamp::detect_bytes(line);
+        let is_header = detected_ts.is_some();
+        if let Some(ts) = detected_ts {
+            *inherited_ts = Some(ts);
+            if needs_level {
+                *inherited_level = LogLevel::detect_bytes(line);
             }
+        } else if needs_level {
+            if let Some(lvl) = LogLevel::detect_bytes(line) {
+                *inherited_level = Some(lvl);
+            }
+        }
 
+        if needs_level || needs_time || needs_header {
             if needs_header && !is_header {
                 return 0;
             }
@@ -1038,6 +1043,48 @@ impl CompiledSearch {
     }
 
     #[inline]
+    fn evaluate_line_bytes_with_cap(
+        &self,
+        line: &[u8],
+        line_number: usize,
+        file_path: Option<&str>,
+        file_name: Option<&str>,
+        collect_cap: usize,
+        inherited_level: &mut Option<LogLevel>,
+        inherited_ts: &mut Option<LineTimestamp>,
+        matches: &mut Vec<LogSearchMatch>,
+        total_matches: &mut usize,
+        matched_lines: &mut usize,
+        truncated: &mut bool,
+    ) {
+        let hit_count = self.match_hits_for_bytes(line, inherited_level, inherited_ts);
+        if hit_count > 0 {
+            *total_matches += hit_count;
+            *matched_lines += 1;
+            if matches.len() < collect_cap {
+                let text = bytes_to_cow_str(line);
+                let display = cap_display_line(&text);
+                let ranges = self
+                    .matcher
+                    .as_ref()
+                    .map(|m| m.find_utf16_spans(&display))
+                    .unwrap_or_default();
+                let timestamp = inherited_ts.as_ref().map(format_line_timestamp);
+                matches.push(LogSearchMatch {
+                    line_number,
+                    content: display,
+                    ranges,
+                    file_path: file_path.map(ToString::to_string),
+                    file_name: file_name.map(ToString::to_string),
+                    timestamp,
+                });
+            } else {
+                *truncated = true;
+            }
+        }
+    }
+
+    #[inline]
     fn evaluate_line_bytes(
         &self,
         line: &[u8],
@@ -1051,36 +1098,55 @@ impl CompiledSearch {
         matched_lines: &mut usize,
         truncated: &mut bool,
     ) {
-        let hit_count = self.match_hits_for_bytes(line, inherited_level, inherited_ts);
-        if hit_count > 0 {
-            *total_matches += hit_count;
-            *matched_lines += 1;
-            if matches.len() < self.cap {
-                let text = bytes_to_cow_str(line);
-                let display = cap_display_line(&text);
-                let ranges = self
-                    .matcher
-                    .as_ref()
-                    .map(|m| m.find_utf16_spans(&display))
-                    .unwrap_or_default();
-                matches.push(LogSearchMatch {
-                    line_number,
-                    content: display,
-                    ranges,
-                    file_path: file_path.map(ToString::to_string),
-                    file_name: file_name.map(ToString::to_string),
-                });
-            } else {
-                *truncated = true;
-            }
-        }
+        self.evaluate_line_bytes_with_cap(
+            line,
+            line_number,
+            file_path,
+            file_name,
+            self.cap,
+            inherited_level,
+            inherited_ts,
+            matches,
+            total_matches,
+            matched_lines,
+            truncated,
+        );
     }
 }
 
 fn file_display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    log_source::display_name_from_locator(&path.to_string_lossy())
+}
+
+/// Water-filling fair quota allocation across multiple log slices so early high-volume slices
+/// never starve subsequent slices when `total_collected > cap`.
+fn compute_water_fill_quotas(counts: &[usize], cap: usize) -> Vec<usize> {
+    let n = counts.len();
+    let mut quotas = vec![0usize; n];
+    let mut remaining = cap;
+
+    while remaining > 0 {
+        let active: Vec<usize> = (0..n).filter(|&i| quotas[i] < counts[i]).collect();
+        if active.is_empty() {
+            break;
+        }
+        let share = remaining / active.len();
+        if share == 0 {
+            for &i in active.iter().take(remaining) {
+                quotas[i] += 1;
+            }
+            break;
+        }
+        let mut distributed = 0usize;
+        for &i in &active {
+            let give = share.min(counts[i] - quotas[i]);
+            quotas[i] += give;
+            distributed += give;
+        }
+        remaining = remaining.saturating_sub(distributed);
+    }
+
+    quotas
 }
 
 pub fn search_log_file(
@@ -1125,6 +1191,7 @@ pub fn search_log_file(
         truncated,
         elapsed_ms: start.elapsed().as_millis(),
         matches,
+        fair_quota_applied: false,
     })
 }
 
@@ -1145,31 +1212,69 @@ pub fn search_log_files(
 
     let mut total_matches = 0usize;
     let mut matched_lines = 0usize;
-    let mut matches = Vec::new();
-    let mut truncated = false;
+    let mut any_slice_truncated = false;
+
+    let slice_count = file_paths.len();
+    let per_slice_collect_cap = if slice_count <= 8 {
+        compiled.cap
+    } else {
+        (compiled.cap / slice_count * 3)
+            .max(80)
+            .min(compiled.cap)
+    };
+
+    let mut per_slice_matches: Vec<Vec<LogSearchMatch>> = Vec::with_capacity(slice_count);
 
     for path in file_paths {
         let path_str = path.to_string_lossy().into_owned();
         let fname = file_display_name(path);
         let mut inherited_level = None;
         let mut inherited_ts = None;
+        let mut slice_matches = Vec::new();
+        let mut slice_truncated = false;
 
         stream_file_lines(path, |line_number, line| {
-            compiled.evaluate_line_bytes(
+            compiled.evaluate_line_bytes_with_cap(
                 line,
                 line_number,
                 Some(&path_str),
                 Some(&fname),
+                per_slice_collect_cap,
                 &mut inherited_level,
                 &mut inherited_ts,
-                &mut matches,
+                &mut slice_matches,
                 &mut total_matches,
                 &mut matched_lines,
-                &mut truncated,
+                &mut slice_truncated,
             );
             Ok(true)
         })?;
+
+        if slice_truncated {
+            any_slice_truncated = true;
+        }
+        per_slice_matches.push(slice_matches);
     }
+
+    let total_collected: usize = per_slice_matches.iter().map(Vec::len).sum();
+    let non_empty_slices = per_slice_matches.iter().filter(|v| !v.is_empty()).count();
+    let (matches, truncated, fair_quota_applied) = if total_collected <= compiled.cap {
+        let mut combined = Vec::with_capacity(total_collected);
+        for mut bucket in per_slice_matches {
+            combined.append(&mut bucket);
+        }
+        let trunc = any_slice_truncated || matched_lines > combined.len();
+        (combined, trunc, trunc && non_empty_slices > 1)
+    } else {
+        let counts: Vec<usize> = per_slice_matches.iter().map(Vec::len).collect();
+        let quotas = compute_water_fill_quotas(&counts, compiled.cap);
+        let mut combined = Vec::with_capacity(compiled.cap);
+        for (mut bucket, quota) in per_slice_matches.into_iter().zip(quotas.into_iter()) {
+            bucket.truncate(quota);
+            combined.append(&mut bucket);
+        }
+        (combined, true, non_empty_slices > 1)
+    };
 
     Ok(LogSearchResult {
         query: query.to_string(),
@@ -1179,6 +1284,7 @@ pub fn search_log_files(
         truncated,
         elapsed_ms: start.elapsed().as_millis(),
         matches,
+        fair_quota_applied,
     })
 }
 
@@ -1222,6 +1328,7 @@ pub fn search_raw_text(
         truncated,
         elapsed_ms: start.elapsed().as_millis(),
         matches,
+        fair_quota_applied: false,
     })
 }
 
@@ -1244,113 +1351,117 @@ pub fn read_file_context(
     let start_line = safe_target.saturating_sub(before_lines).max(1);
     let end_line = safe_target.saturating_add(after_lines);
 
-    let mut file = File::open(path).map_err(|e| format!("无法打开日志文件: {e}"))?;
-    let mut chunk = vec![0u8; READ_BUF_SIZE];
-    let mut carry: Vec<u8> = Vec::new();
+    let locator = path.to_string_lossy();
+    let (result, _) = log_source::with_log_reader(&locator, |reader, _meta| {
+        let mut chunk = vec![0u8; READ_BUF_SIZE];
+        let mut carry: Vec<u8> = Vec::new();
 
-    let mut completed_lines = 0usize;
-    let mut lines = Vec::with_capacity(end_line.saturating_sub(start_line).saturating_add(1));
-    let mut has_more_after = false;
+        let mut completed_lines = 0usize;
+        let mut lines = Vec::with_capacity(end_line.saturating_sub(start_line).saturating_add(1));
+        let mut has_more_after = false;
 
-    let mut push_context_line = |line_number: usize, raw: &[u8]| {
-        let clean = strip_line_ending_and_bom(raw, line_number == 1);
-        let text = bytes_to_cow_str(clean);
-        let display = cap_display_line(&text);
-        let ranges = matcher
-            .as_ref()
-            .map(|m| m.find_utf16_spans(&display))
-            .unwrap_or_default();
-        lines.push(LogContextLine {
-            line_number,
-            content: display,
-            is_target: line_number == safe_target,
-            ranges,
-        });
-    };
+        let mut push_context_line = |line_number: usize, raw: &[u8]| {
+            let clean = strip_line_ending_and_bom(raw, line_number == 1);
+            let text = bytes_to_cow_str(clean);
+            let display = cap_display_line(&text);
+            let ranges = matcher
+                .as_ref()
+                .map(|m| m.find_utf16_spans(&display))
+                .unwrap_or_default();
+            lines.push(LogContextLine {
+                line_number,
+                content: display,
+                is_target: line_number == safe_target,
+                ranges,
+            });
+        };
 
-    'outer: loop {
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| format!("读取日志上下文失败: {e}"))?;
-        if n == 0 {
-            if !carry.is_empty() {
-                completed_lines += 1;
-                if completed_lines >= start_line && completed_lines <= end_line {
-                    push_context_line(completed_lines, &carry);
-                } else if completed_lines > end_line {
-                    has_more_after = true;
+        'outer: loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| format!("读取日志上下文失败: {e}"))?;
+            if n == 0 {
+                if !carry.is_empty() {
+                    completed_lines += 1;
+                    if completed_lines >= start_line && completed_lines <= end_line {
+                        push_context_line(completed_lines, &carry);
+                    } else if completed_lines > end_line {
+                        has_more_after = true;
+                    }
+                    carry.clear();
                 }
-                carry.clear();
+                break;
             }
-            break;
-        }
 
-        if completed_lines >= end_line {
-            completed_lines += 1;
-            has_more_after = true;
-            break;
-        }
-
-        let buf = &chunk[..n];
-        let mut start = 0usize;
-
-        // Fast SIMD skip before reaching `start_line` (zero copy, zero allocation)
-        if completed_lines + 1 < start_line {
-            let mut reached_window = false;
-            for pos in memchr::memchr_iter(b'\n', buf) {
-                completed_lines += 1;
-                if completed_lines + 1 >= start_line {
-                    start = pos + 1;
-                    reached_window = true;
-                    break;
-                }
-            }
-            if !reached_window {
-                continue;
-            }
-        }
-
-        // Collect lines within [start_line..=end_line]
-        let window_start = start;
-        for rel_pos in memchr::memchr_iter(b'\n', &buf[window_start..]) {
-            let abs_pos = window_start + rel_pos;
-            completed_lines += 1;
-            if completed_lines > end_line {
-                has_more_after = true;
-                break 'outer;
-            }
-            if !carry.is_empty() {
-                carry.extend_from_slice(&buf[start..=abs_pos]);
-                push_context_line(completed_lines, &carry);
-                carry.clear();
-            } else {
-                push_context_line(completed_lines, &buf[start..=abs_pos]);
-            }
-            start = abs_pos + 1;
-        }
-
-        if start < n {
             if completed_lines >= end_line {
                 completed_lines += 1;
                 has_more_after = true;
                 break;
             }
-            carry.extend_from_slice(&buf[start..n]);
+
+            let buf = &chunk[..n];
+            let mut start = 0usize;
+
+            // Fast SIMD skip before reaching `start_line` (zero copy, zero allocation)
+            if completed_lines + 1 < start_line {
+                let mut reached_window = false;
+                for pos in memchr::memchr_iter(b'\n', buf) {
+                    completed_lines += 1;
+                    if completed_lines + 1 >= start_line {
+                        start = pos + 1;
+                        reached_window = true;
+                        break;
+                    }
+                }
+                if !reached_window {
+                    continue;
+                }
+            }
+
+            // Collect lines within [start_line..=end_line]
+            let window_start = start;
+            for rel_pos in memchr::memchr_iter(b'\n', &buf[window_start..]) {
+                let abs_pos = window_start + rel_pos;
+                completed_lines += 1;
+                if completed_lines > end_line {
+                    has_more_after = true;
+                    break 'outer;
+                }
+                if !carry.is_empty() {
+                    carry.extend_from_slice(&buf[start..=abs_pos]);
+                    push_context_line(completed_lines, &carry);
+                    carry.clear();
+                } else {
+                    push_context_line(completed_lines, &buf[start..=abs_pos]);
+                }
+                start = abs_pos + 1;
+            }
+
+            if start < n {
+                if completed_lines >= end_line {
+                    completed_lines += 1;
+                    has_more_after = true;
+                    break;
+                }
+                carry.extend_from_slice(&buf[start..n]);
+            }
         }
-    }
 
-    let actual_start = lines.first().map(|l| l.line_number).unwrap_or(start_line);
-    let actual_end = lines.last().map(|l| l.line_number).unwrap_or(actual_start);
+        let actual_start = lines.first().map(|l| l.line_number).unwrap_or(start_line);
+        let actual_end = lines.last().map(|l| l.line_number).unwrap_or(actual_start);
 
-    Ok(LogContextResult {
-        target_line: safe_target,
-        start_line: actual_start,
-        end_line: actual_end,
-        total_lines: completed_lines,
-        has_more_before: actual_start > 1,
-        has_more_after,
-        lines,
-    })
+        Ok(LogContextResult {
+            target_line: safe_target,
+            start_line: actual_start,
+            end_line: actual_end,
+            total_lines: completed_lines,
+            has_more_before: actual_start > 1,
+            has_more_after,
+            lines,
+        })
+    })?;
+
+    Ok(result)
 }
 
 pub fn read_raw_text_context(
@@ -1469,6 +1580,7 @@ pub fn load_lines_by_numbers(
             truncated: false,
             elapsed_ms: start.elapsed().as_millis(),
             matches: Vec::new(),
+            fair_quota_applied: false,
         });
     }
 
@@ -1491,12 +1603,14 @@ pub fn load_lines_by_numbers(
                 .as_ref()
                 .map(|m| m.find_utf16_spans(&display))
                 .unwrap_or_default();
+            let timestamp = LineTimestamp::detect_bytes(line_bytes).map(|ts| format_line_timestamp(&ts));
             matches.push(LogSearchMatch {
                 line_number,
                 content: display,
                 ranges,
                 file_path: path_str_opt.clone(),
                 file_name: file_name_opt.clone(),
+                timestamp,
             });
             cursor += 1;
             if cursor >= targets.len() {
@@ -1530,6 +1644,7 @@ pub fn load_lines_by_numbers(
         truncated: reported_total > loaded,
         elapsed_ms: start.elapsed().as_millis(),
         matches,
+        fair_quota_applied: false,
     })
 }
 
@@ -1588,12 +1703,15 @@ pub fn load_lines_by_file_targets(
                     .as_ref()
                     .map(|m| m.find_utf16_spans(&display))
                     .unwrap_or_default();
+                let timestamp = LineTimestamp::detect_bytes(line_bytes)
+                    .map(|ts| format_line_timestamp(&ts));
                 matches.push(LogSearchMatch {
                     line_number,
                     content: display,
                     ranges,
                     file_path: Some(path_str.clone()),
                     file_name: Some(fname.clone()),
+                    timestamp,
                 });
                 cursor += 1;
                 if cursor >= targets.len() || matches.len() >= MAX_COMBINED_LINES {
@@ -1614,6 +1732,7 @@ pub fn load_lines_by_file_targets(
         truncated: reported_total > loaded,
         elapsed_ms: start.elapsed().as_millis(),
         matches,
+        fair_quota_applied: false,
     })
 }
 
@@ -2506,34 +2625,62 @@ pub fn extract_search_grounding_meta(
     let mut sample_headers: Vec<String> = Vec::new();
 
     if let Some(path) = file_path {
-        if let Ok(mut file) = File::open(path) {
-            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let head_len = (file_len as usize).min(SAMPLE_WINDOW_BYTES);
-            let mut head_buf = vec![0u8; head_len];
-            if head_len > 0 {
-                if let Ok(n) = file.read(&mut head_buf) {
-                    head_buf.truncate(n);
-                    collect_grounding_from_head_lines(
-                        head_buf.split(|&b| b == b'\n'),
-                        &mut first_timestamp,
-                        &mut sample_headers,
-                    );
-                    if file_len <= SAMPLE_WINDOW_BYTES as u64 {
-                        last_timestamp = find_last_timestamp_in_bytes(&head_buf, false);
-                    }
-                }
-            }
+        let locator = path.to_string_lossy();
+        let is_plain_disk = path.is_file()
+            && !locator.contains(log_source::VIRTUAL_PATH_SEP)
+            && !locator.to_ascii_lowercase().ends_with(".gz");
 
-            if file_len > SAMPLE_WINDOW_BYTES as u64 {
-                let tail_offset = -(SAMPLE_WINDOW_BYTES as i64);
-                if file.seek(SeekFrom::End(tail_offset)).is_ok() {
-                    let mut tail_buf = vec![0u8; SAMPLE_WINDOW_BYTES];
-                    if let Ok(n) = file.read(&mut tail_buf) {
-                        tail_buf.truncate(n);
-                        last_timestamp = find_last_timestamp_in_bytes(&tail_buf, true);
+        if is_plain_disk {
+            if let Ok(mut file) = File::open(path) {
+                let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let head_len = (file_len as usize).min(SAMPLE_WINDOW_BYTES);
+                let mut head_buf = vec![0u8; head_len];
+                if head_len > 0 {
+                    if let Ok(n) = file.read(&mut head_buf) {
+                        head_buf.truncate(n);
+                        collect_grounding_from_head_lines(
+                            head_buf.split(|&b| b == b'\n'),
+                            &mut first_timestamp,
+                            &mut sample_headers,
+                        );
+                        if file_len <= SAMPLE_WINDOW_BYTES as u64 {
+                            last_timestamp = find_last_timestamp_in_bytes(&head_buf, false);
+                        }
+                    }
+                }
+
+                if file_len > SAMPLE_WINDOW_BYTES as u64 {
+                    let tail_offset = -(SAMPLE_WINDOW_BYTES as i64);
+                    if file.seek(SeekFrom::End(tail_offset)).is_ok() {
+                        let mut tail_buf = vec![0u8; SAMPLE_WINDOW_BYTES];
+                        if let Ok(n) = file.read(&mut tail_buf) {
+                            tail_buf.truncate(n);
+                            last_timestamp = find_last_timestamp_in_bytes(&tail_buf, true);
+                        }
                     }
                 }
             }
+        } else {
+            // Compressed or archive-nested stream: read only head 64KB to keep grounding fast (<10ms).
+            let _ = log_source::with_log_reader(&locator, |reader, _meta| {
+                let mut head_buf = vec![0u8; SAMPLE_WINDOW_BYTES];
+                let mut filled = 0usize;
+                while filled < head_buf.len() {
+                    match reader.read(&mut head_buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(_) => break,
+                    }
+                }
+                head_buf.truncate(filled);
+                collect_grounding_from_head_lines(
+                    head_buf.split(|&b| b == b'\n'),
+                    &mut first_timestamp,
+                    &mut sample_headers,
+                );
+                last_timestamp = find_last_timestamp_in_bytes(&head_buf, false);
+                Ok(())
+            });
         }
     } else if let Some(text) = raw_text {
         collect_grounding_from_head_lines(
@@ -3057,5 +3204,118 @@ java.net.SocketTimeoutException: Read timed out\n\
         let _ = fs::remove_file(&tmp_a);
         let _ = fs::remove_file(&tmp_b);
         let _ = fs::remove_file(&tmp_out);
+    }
+
+    #[test]
+    fn water_fill_fair_quota_prevents_early_slice_starvation() {
+        let quotas = compute_water_fill_quotas(&[800, 120, 40, 600, 15], 1000);
+        assert_eq!(quotas.iter().sum::<usize>(), 1000);
+        assert_eq!(quotas[1], 120);
+        assert_eq!(quotas[2], 40);
+        assert_eq!(quotas[4], 15);
+        assert!(quotas[0] >= 412 && quotas[3] >= 412);
+    }
+
+    #[test]
+    fn end_to_end_zip_with_log_gz_slices_parse_search_context_and_trace() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let gz = |s: &str| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(s.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "logpilot_e2e_zip_gz_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let zip_path = dir.join("root@192.168.224.102-2 (2).zip");
+
+        let slice1 = "\
+2026-12-16 17:01:00.100 INFO  [http-1] traceId=TR-ZIP-99 报销单开始提交
+2026-12-16 17:01:02.200 ERROR [http-1] traceId=TR-ZIP-99 报销校验失败
+java.lang.IllegalStateException: budget locked
+\tat com.bosssoft.expense.BudgetService.lock(BudgetService.java:42)
+";
+        let slice2 = "\
+2026-12-16 17:15:00.100 INFO  [http-2] traceId=TR-ZIP-99 补偿重试中
+2026-12-16 17:15:05.500 ERROR [http-2] traceId=TR-ZIP-99 报销回调超时
+java.net.SocketTimeoutException: Read timed out
+\tat com.bosssoft.expense.PayClient.call(PayClient.java:88)
+";
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file(
+                "expense-reimburse-assembly-server-7cd84c6458-khplq-2026121617-2.log.gz",
+                opts,
+            )
+            .unwrap();
+            zw.write_all(&gz(slice2)).unwrap();
+            zw.start_file(
+                "expense-reimburse-assembly-server-7cd84c6458-khplq-2026121617-1.log.gz",
+                opts,
+            )
+            .unwrap();
+            zw.write_all(&gz(slice1)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let resolved =
+            crate::log_source::resolve_log_inputs(&[zip_path.to_string_lossy().into_owned()])
+                .unwrap();
+        assert_eq!(resolved.entries.len(), 2);
+        let p1 = PathBuf::from(&resolved.entries[0].locator);
+        let p2 = PathBuf::from(&resolved.entries[1].locator);
+
+        // 1. Parse each nested .log.gz slice
+        let scan1 = crate::log_parser::parse_log_file(&p1, "com.bosssoft", 50, |_| {}).unwrap();
+        assert_eq!(scan1.total_lines, 4);
+        assert_eq!(scan1.clusters.len(), 1);
+        assert_eq!(
+            scan1.first_timestamp.as_deref(),
+            Some("2026-12-16 17:01:00.100")
+        );
+
+        // 2. Multi-slice search with timestamp attachment & fair quota
+        let search = search_log_files(
+            &[p1.clone(), p2.clone()],
+            "TR-ZIP-99",
+            &SearchFilterOptions {
+                max_results: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(search.matched_lines, 4);
+        assert_eq!(search.matches.len(), 2);
+        assert!(search.fair_quota_applied);
+        // Fair quota guarantees 1 match from slice 1 and 1 match from slice 2!
+        assert_eq!(search.matches[0].file_path.as_deref(), Some(p1.to_string_lossy().as_ref()));
+        assert_eq!(search.matches[1].file_path.as_deref(), Some(p2.to_string_lossy().as_ref()));
+        assert_eq!(search.matches[0].timestamp.as_deref(), Some("2026-12-16 17:01:00"));
+        assert_eq!(search.matches[1].timestamp.as_deref(), Some("2026-12-16 17:15:00"));
+
+        // 3. Context read directly inside zip -> .log.gz
+        let ctx = read_file_context(&p2, 2, 1, 2, Some("超时"), false, false).unwrap();
+        assert_eq!(ctx.lines.len(), 4);
+        assert!(ctx.lines[1].is_target);
+        assert!(ctx.lines[1].content.contains("报销回调超时"));
+
+        // 4. TraceId timeline across nested .log.gz slices
+        let trace = extract_trace_timeline_multi(&[p1, p2], None, "TR-ZIP-99").unwrap();
+        assert_eq!(trace.total_events, 4);
+        assert_eq!(trace.error_events, 2);
+        assert_eq!(trace.involved_files.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
