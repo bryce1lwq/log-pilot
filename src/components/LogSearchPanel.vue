@@ -37,6 +37,8 @@ import {
   Trash2,
   Wand2,
   AlertTriangle,
+  Braces,
+  Database,
 } from "lucide-vue-next";
 import {
   exportFilteredLog,
@@ -58,12 +60,18 @@ import type {
   LogSearchMatch,
   LogSearchResult,
   LogSourceEntry,
+  PayloadViewerRequest,
 } from "../types";
 import {
   extractFileBaseName,
   fileDotClass,
   filePillClass,
 } from "../utils/fileColors";
+import {
+  detectLinePayloadKind,
+  isMyBatisSqlLine,
+  type PayloadKind,
+} from "../utils/payloadFormatter";
 
 interface TextSegment {
   text: string;
@@ -237,6 +245,7 @@ const emit = defineEmits<{
     }
   ): void;
   (e: "analyze-trace", traceId: string): void;
+  (e: "open-payload-viewer", payload: PayloadViewerRequest): void;
   (e: "toast", message: string): void;
 }>();
 
@@ -261,6 +270,7 @@ const activeClusterFocus = ref<ClusterFocusState | null>(null);
 const selectedMatchIdx = ref<number>(-1);
 const inspectedLineNumber = ref<number | null>(null);
 const selectedSelectionText = ref<string>("");
+const selectedRawSnippet = ref<string>("");
 
 // Line-range selection (click start line + Shift+click end line)
 const rangeStartLine = ref<number | null>(null);
@@ -1081,15 +1091,128 @@ async function searchByKeyword(keyword: string) {
   await handleSearch();
 }
 
+const linePayloadKindMap = computed<Map<number, PayloadKind>>(() => {
+  const map = new Map<number, PayloadKind>();
+  const lines = contextResult.value?.lines ?? [];
+  for (const line of lines) {
+    const kind = detectLinePayloadKind(line.content);
+    if (kind) map.set(line.lineNumber, kind);
+  }
+  return map;
+});
+
+function buildPayloadForLine(lineNumber: number): PayloadViewerRequest | null {
+  const lines = contextResult.value?.lines ?? [];
+  const idx = lines.findIndex((l) => l.lineNumber === lineNumber);
+  if (idx < 0) return null;
+
+  const target = lines[idx];
+  const fileTag = activeContextFileName.value || "当前日志";
+  const mbKind = isMyBatisSqlLine(target.content);
+
+  if (mbKind === "preparing") {
+    for (let k = idx + 1; k < Math.min(lines.length, idx + 7); k++) {
+      const nextKind = isMyBatisSqlLine(lines[k].content);
+      if (nextKind === "preparing") break;
+      if (nextKind === "parameters") {
+        return {
+          rawText: `${target.content}\n${lines[k].content}`,
+          sourceLabel: `L${target.lineNumber}+L${lines[k].lineNumber} · ${fileTag}`,
+          preferredKind: "sql",
+        };
+      }
+    }
+  } else if (mbKind === "parameters") {
+    for (let k = idx - 1; k >= Math.max(0, idx - 6); k--) {
+      const prevKind = isMyBatisSqlLine(lines[k].content);
+      if (prevKind === "parameters") break;
+      if (prevKind === "preparing") {
+        return {
+          rawText: `${lines[k].content}\n${target.content}`,
+          sourceLabel: `L${lines[k].lineNumber}+L${target.lineNumber} · ${fileTag}`,
+          preferredKind: "sql",
+        };
+      }
+    }
+  }
+
+  return {
+    rawText: target.content,
+    sourceLabel: `L${target.lineNumber} · ${fileTag}`,
+    preferredKind: linePayloadKindMap.value.get(target.lineNumber) ?? "auto",
+  };
+}
+
+function getInspectablePayload(): PayloadViewerRequest | null {
+  const fileTag = activeContextFileName.value || "当前日志";
+  const rawSel = selectedRawSnippet.value.trim();
+  if (rawSel) {
+    return {
+      rawText: rawSel,
+      sourceLabel: `选中文本 · ${fileTag}`,
+      preferredKind: "auto",
+    };
+  }
+  if (normalizedRange.value && selectedRangeLines.value.length > 0) {
+    return {
+      rawText: selectedRangeLines.value.map((l) => l.content).join("\n"),
+      sourceLabel: `L${normalizedRange.value.start}~L${normalizedRange.value.end} · ${fileTag}`,
+      preferredKind: "auto",
+    };
+  }
+  const activeLine =
+    inspectedLineNumber.value ?? contextResult.value?.targetLine ?? null;
+  if (activeLine !== null) {
+    return buildPayloadForLine(activeLine);
+  }
+  return null;
+}
+
+function handleOpenLinePayload(lineNumber: number) {
+  const req = buildPayloadForLine(lineNumber);
+  if (!req) return;
+  emit("open-payload-viewer", req);
+}
+
+function handleFormatSelection() {
+  const rawSel = selectedRawSnippet.value.trim();
+  if (!rawSel) return;
+  const fileTag = activeContextFileName.value || "当前日志";
+  emit("open-payload-viewer", {
+    rawText: rawSel,
+    sourceLabel: `选中文本 · ${fileTag}`,
+    preferredKind: "auto",
+  });
+}
+
+function handleFormatCurrentContext() {
+  const req = getInspectablePayload();
+  if (req) {
+    emit("open-payload-viewer", req);
+  } else {
+    emit("open-payload-viewer", {
+      rawText: "",
+      sourceLabel: "手动粘贴分析",
+      openEditor: true,
+    });
+  }
+}
+
 defineExpose({
   inspectCluster,
   searchByKeyword,
   jumpToLineNumber,
+  getInspectablePayload,
 });
 
 function handleContextMouseUp() {
   const sel = window.getSelection();
   const text = sel?.toString().trim() ?? "";
+  if (text.length >= 2 && text.length <= 512_000) {
+    selectedRawSnippet.value = text;
+  } else {
+    selectedRawSnippet.value = "";
+  }
   if (
     text.length >= 2 &&
     text.length <= 100 &&
@@ -1211,6 +1334,7 @@ watch(
   () => {
     contextRequestSeq += 1;
     selectedSelectionText.value = "";
+    selectedRawSnippet.value = "";
     clearRangeSelection();
     collapsedGroups.value = new Set();
     contextError.value = null;
@@ -1443,6 +1567,7 @@ async function selectMatch(idx: number) {
   currentContextTarget.value = targetLine;
   inspectedLineNumber.value = targetLine;
   selectedSelectionText.value = "";
+  selectedRawSnippet.value = "";
   clearRangeSelection();
   beforeLines.value = 30;
   afterLines.value = 50;
@@ -2916,6 +3041,18 @@ onBeforeUnmount(() => {
               </span>
             </button>
 
+            <!-- Quick Format for Selected Text (supports multi-line & super-long selections) -->
+            <button
+              v-if="selectedRawSnippet"
+              type="button"
+              title="将当前选中的文本送入 JSON / SQL 格式化查看器"
+              class="flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-50 dark:bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-500/20"
+              @click="handleFormatSelection"
+            >
+              <Braces class="h-3 w-3 shrink-0" />
+              <span>格式化选中</span>
+            </button>
+
             <!-- Bookmark Navigation Pill -->
             <div
               v-if="sortedBookmarks.length > 0"
@@ -2962,6 +3099,16 @@ onBeforeUnmount(() => {
             >
               Shift+点行号可框选精准区间
             </span>
+
+            <button
+              type="button"
+              title="一键格式化当前定位行 / 框选区间内的 JSON 或 SQL（自动配对 MyBatis 参数行）"
+              class="flex items-center gap-1 rounded-md border border-sky-300 dark:border-sky-500/40 bg-sky-50 dark:bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 transition hover:bg-sky-100 dark:hover:bg-sky-500/20"
+              @click="handleFormatCurrentContext"
+            >
+              <Braces class="h-3 w-3" />
+              JSON/SQL
+            </button>
 
             <button
               type="button"
@@ -3193,6 +3340,33 @@ onBeforeUnmount(() => {
 
               <!-- Line Content -->
               <span class="min-w-0 flex-1 select-text py-0.5">
+                <button
+                  v-if="linePayloadKindMap.has(line.lineNumber)"
+                  type="button"
+                  :title="
+                    linePayloadKindMap.get(line.lineNumber) === 'sql'
+                      ? '一键格式化此行 SQL（自动配对 MyBatis 参数）'
+                      : '一键格式化查看此行 JSON 折叠树'
+                  "
+                  class="mr-1.5 inline-flex shrink-0 select-none items-center gap-0.5 rounded border px-1 py-0 align-baseline font-sans text-[9.5px] font-semibold leading-4 transition"
+                  :class="
+                    linePayloadKindMap.get(line.lineNumber) === 'sql'
+                      ? 'border-emerald-300/80 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/30'
+                      : 'border-sky-300/80 bg-sky-50 text-sky-700 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/30'
+                  "
+                  @click.stop="handleOpenLinePayload(line.lineNumber)"
+                >
+                  <Database
+                    v-if="linePayloadKindMap.get(line.lineNumber) === 'sql'"
+                    class="h-2.5 w-2.5"
+                  />
+                  <Braces v-else class="h-2.5 w-2.5" />
+                  {{
+                    linePayloadKindMap.get(line.lineNumber) === "sql"
+                      ? "SQL"
+                      : "JSON"
+                  }}
+                </button>
                 <template
                   v-for="(seg, sIdx) in buildSegments(line.content, line.ranges)"
                   :key="sIdx"

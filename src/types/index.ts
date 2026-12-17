@@ -352,3 +352,10 @@ export interface UpdateCheckResult {
   recentReleases: ReleaseNoteItem[];
   statusMessage: string;
 }
+
+export interface PayloadViewerRequest {
+  rawText: string;
+  sourceLabel?: string;
+  preferredKind?: "json" | "sql" | "auto";
+  openEditor?: boolean;
+}

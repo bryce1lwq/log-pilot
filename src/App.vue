@@ -20,6 +20,7 @@ import {
   FileSearch,
   PanelLeftClose,
   PanelLeftOpen,
+  Braces,
 } from "lucide-vue-next";
 import LogDropZone from "./components/LogDropZone.vue";
 import ErrorClusterList from "./components/ErrorClusterList.vue";
@@ -29,6 +30,7 @@ import SettingsModal from "./components/SettingsModal.vue";
 import CaseDrawer from "./components/CaseDrawer.vue";
 import TraceAnalysisDrawer from "./components/TraceAnalysisDrawer.vue";
 import GlobalTriageDrawer from "./components/GlobalTriageDrawer.vue";
+import PayloadViewerModal from "./components/PayloadViewerModal.vue";
 import {
   checkAppUpdates,
   deleteCase,
@@ -59,6 +61,7 @@ import {
 } from "./constants/models";
 import { applyTheme, getInitialTheme, normalizeTheme } from "./utils/theme";
 import { extractFileBaseName } from "./utils/fileColors";
+import { extractPayloads } from "./utils/payloadFormatter";
 import type {
   AppConfig,
   ChatMessage,
@@ -68,6 +71,7 @@ import type {
   FileClusterSource,
   LogScanResult,
   LogSourceEntry,
+  PayloadViewerRequest,
   PreparedContext,
   ProjectProfile,
   ScanProgressEvent,
@@ -181,6 +185,44 @@ async function handleToggleAutoCheckUpdate(enabled: boolean) {
 
 const casesOpen = ref(false);
 const cases = ref<DiagnosisCase[]>([]);
+
+const payloadViewerOpen = ref(false);
+const payloadViewerRequest = ref<PayloadViewerRequest | null>(null);
+
+function handleOpenPayloadViewer(req: PayloadViewerRequest) {
+  payloadViewerRequest.value = { ...req };
+  payloadViewerOpen.value = true;
+}
+
+function handleOpenPayloadViewerFromToolbar() {
+  const candidate = logSearchPanelRef.value?.getInspectablePayload() ?? null;
+  if (candidate && candidate.rawText.trim()) {
+    const extracted = extractPayloads(candidate.rawText);
+    if (extracted.length > 0) {
+      handleOpenPayloadViewer({ ...candidate, openEditor: false });
+      return;
+    }
+  }
+  handleOpenPayloadViewer({
+    rawText: "",
+    sourceLabel: "手动粘贴分析",
+    openEditor: true,
+  });
+}
+
+async function handleSearchValueFromPayload(keyword: string) {
+  const trimmed = keyword.trim();
+  if (!trimmed) return;
+  payloadViewerOpen.value = false;
+  if (logSources.value.length === 0) {
+    showToast("请先导入日志后再执行关键字检索");
+    return;
+  }
+  workspaceMode.value = "search";
+  await nextTick();
+  await logSearchPanelRef.value?.searchByKeyword(trimmed);
+  showToast(`已回填检索：${trimmed}`);
+}
 
 const modelMenuOpen = ref(false);
 const modelMenuRef = ref<HTMLElement | null>(null);
@@ -1931,6 +1973,16 @@ async function handleDeleteCase(caseId: string) {
                 日志关键字检索
               </button>
             </div>
+
+            <button
+              type="button"
+              title="打开 JSON / SQL 格式化查看器（自动提取当前定位行或选中文本，支持手动粘贴）"
+              class="flex items-center gap-1.5 rounded-lg border border-sky-300/80 dark:border-sky-500/35 bg-sky-50/90 dark:bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 transition hover:border-sky-400 hover:bg-sky-100/90 dark:hover:border-sky-400/60 dark:hover:bg-sky-500/20 whitespace-nowrap"
+              @click="handleOpenPayloadViewerFromToolbar"
+            >
+              <Braces class="h-3.5 w-3.5 shrink-0" />
+              <span>JSON / SQL 查看</span>
+            </button>
           </div>
 
           <span
@@ -1985,6 +2037,7 @@ async function handleDeleteCase(caseId: string) {
             @update:scope="handleSelectScope"
             @diagnose-snippet="handleDiagnoseSearchSnippet"
             @analyze-trace="handleAnalyzeTrace"
+            @open-payload-viewer="handleOpenPayloadViewer"
             @toast="showToast"
           />
         </div>
@@ -2044,6 +2097,14 @@ async function handleDeleteCase(caseId: string) {
       @close="triageDrawerOpen = false"
       @reanalyze="runGlobalAiTriage"
       @select-cluster="handleSelectClusterFromTriage"
+    />
+
+    <PayloadViewerModal
+      :open="payloadViewerOpen"
+      :initial-request="payloadViewerRequest"
+      @close="payloadViewerOpen = false"
+      @search-value="handleSearchValueFromPayload"
+      @toast="showToast"
     />
   </div>
 </template>
