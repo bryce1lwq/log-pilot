@@ -678,7 +678,7 @@ onBeforeUnmount(() => {
         <div
           class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-900/90 px-4 py-2.5"
         >
-          <div class="flex min-w-0 items-center gap-2.5">
+          <div class="flex flex-1 min-w-0 items-center gap-2.5">
             <div
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
               :class="
@@ -690,28 +690,26 @@ onBeforeUnmount(() => {
               <Database v-if="activePayload?.kind === 'sql'" class="h-4 w-4" />
               <Braces v-else class="h-4 w-4" />
             </div>
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                  JSON / SQL 格式化查看器
-                </h2>
-                <span
-                  class="max-w-[260px] truncate rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 font-mono text-[10.5px] text-slate-600 dark:text-slate-300"
-                  :title="sourceLabel"
-                >
-                  {{ sourceLabel }}
-                </span>
-                <span
-                  v-if="activePayload"
-                  class="hidden sm:inline font-mono text-[10.5px] text-slate-400 dark:text-slate-500"
-                >
-                  {{ formatCharCount(activePayload.charCount) }}
-                  <template v-if="activePayload.jsonStats">
-                    · {{ activePayload.jsonStats.nodeCount.toLocaleString() }} 节点 · 深度
-                    {{ activePayload.jsonStats.maxDepth }}
-                  </template>
-                </span>
-              </div>
+            <div class="flex flex-1 min-w-0 items-center gap-2">
+              <h2 class="shrink-0 text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                JSON / SQL 格式化查看器
+              </h2>
+              <span
+                class="min-w-0 truncate rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-0.5 font-mono text-[10.5px] text-slate-600 dark:text-slate-300"
+                :title="sourceLabel"
+              >
+                {{ sourceLabel }}
+              </span>
+              <span
+                v-if="activePayload"
+                class="hidden sm:inline shrink-0 whitespace-nowrap font-mono text-[10.5px] text-slate-400 dark:text-slate-500"
+              >
+                {{ formatCharCount(activePayload.charCount) }}
+                <template v-if="activePayload.jsonStats">
+                  · {{ activePayload.jsonStats.nodeCount.toLocaleString() }} 节点 · 深度
+                  {{ activePayload.jsonStats.maxDepth }}
+                </template>
+              </span>
             </div>
           </div>
 
@@ -1149,7 +1147,7 @@ onBeforeUnmount(() => {
                   class="h-3 w-3 text-emerald-500"
                 />
                 <Copy v-else class="h-3 w-3" />
-                复制压缩
+                复制原文
               </button>
             </div>
           </div>
