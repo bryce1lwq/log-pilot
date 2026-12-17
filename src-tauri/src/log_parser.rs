@@ -1,4 +1,5 @@
 use crate::models::{ErrorCluster, LogScanResult, ScanProgressEvent, StackFrame};
+use crate::soft_error;
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
 use regex::Regex;
@@ -605,14 +606,75 @@ fn flush_event(
         }
     }
 
+    let mut cluster_kind = "stack_exception".to_string();
+    let mut log_level = if event.is_error_level {
+        "ERROR".to_string()
+    } else {
+        String::new()
+    };
+    let mut biz_code: Option<String> = None;
+    let mut biz_msg: Option<String> = None;
+    let mut source_location: Option<String> = None;
+    let mut soft_fingerprint: Option<String> = None;
+
     if root_exception_type.is_empty() && all_frames.is_empty() {
-        // Check if it is an ERROR log line with meaningful message
+        // Non-stack ERROR / [E] log: strip structured header, extract business error code & synthetic source frame
         if let Some(first) = event.lines.first() {
             if !event.is_error_level && !first.contains("ERROR") && !first.contains("FATAL") {
                 return;
             }
-            root_exception_type = "ApplicationErrorLog".to_string();
-            root_message = first.chars().take(180).collect();
+            let header = soft_error::parse_structured_header(first);
+            if !header.log_level.is_empty() {
+                log_level = header.log_level.clone();
+            } else {
+                log_level = "ERROR".to_string();
+            }
+            source_location = header.source_location.clone();
+
+            let mut effective_body = if header.body.is_empty() {
+                first.trim().to_string()
+            } else {
+                header.body.clone()
+            };
+            if event.lines.len() > 1 {
+                for extra in event.lines.iter().skip(1) {
+                    let t = extra.trim();
+                    if !t.is_empty() {
+                        effective_body.push(' ');
+                        effective_body.push_str(t);
+                    }
+                }
+            }
+
+            let info = soft_error::extract_soft_error_info(&effective_body);
+            if let Some(synth_frame) = soft_error::build_synthetic_frame(&header, package_prefix) {
+                all_frames.push(synth_frame);
+            }
+
+            biz_code = info.biz_code;
+            biz_msg = info.biz_msg;
+
+            let loc_key = source_location.as_deref().unwrap_or("-");
+            let msg_for_norm = biz_msg
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&effective_body);
+            let norm = soft_error::normalize_soft_message(msg_for_norm);
+
+            if let Some(ref code) = biz_code {
+                cluster_kind = "soft_biz_error".to_string();
+                root_exception_type = format!("BizError[{code}]");
+                soft_fingerprint = Some(format!("SoftBiz@{loc_key}@{code}@{norm}"));
+            } else {
+                cluster_kind = "app_error".to_string();
+                root_exception_type = match &source_location {
+                    Some(loc) => format!("AppError[{loc}]"),
+                    None => "ApplicationErrorLog".to_string(),
+                };
+                soft_fingerprint = Some(format!("AppError@{loc_key}@{norm}"));
+            }
+
+            root_message = effective_body.chars().take(220).collect();
         } else {
             return;
         }
@@ -642,15 +704,19 @@ fn flush_event(
         .next()
         .unwrap_or(&root_exception_type);
 
-    let fingerprint = match anchor {
-        Some(f) => format!(
-            "{}@{}.{}:{}",
-            short_exc,
-            f.class_name,
-            f.method_name,
-            f.line_number.unwrap_or(0)
-        ),
-        None => format!("{}@{}", short_exc, normalize_message(&root_message)),
+    let fingerprint = if let Some(sf) = soft_fingerprint {
+        sf
+    } else {
+        match anchor {
+            Some(f) => format!(
+                "{}@{}.{}:{}",
+                short_exc,
+                f.class_name,
+                f.method_name,
+                f.line_number.unwrap_or(0)
+            ),
+            None => format!("{}@{}", short_exc, normalize_message(&root_message)),
+        }
     };
 
     let ts = if event.timestamp.is_empty() {
@@ -703,6 +769,11 @@ fn flush_event(
                 } else {
                     Vec::new()
                 },
+                cluster_kind,
+                log_level,
+                biz_code,
+                biz_msg,
+                source_location,
             }
         });
 }
@@ -783,5 +854,45 @@ com.bosssoft.expense.FeignInvokeException: 劳务费不能重复报销\r\n\
         assert_eq!(c.last_seen, "2026-12-03 09:32:18.663");
         assert_eq!(c.sample_trace_id.as_deref(), Some("1d0656e3bc6147c8"));
         assert_eq!(c.exception_type, "com.bosssoft.expense.FeignInvokeException");
+    }
+
+    #[test]
+    fn clusters_bracketed_non_stack_soft_errors_and_skips_info_lines() {
+        let sample = "\
+[2026-12-05 08:10:20.111] [budget-sync-worker] [http-nio-8080-exec-12] [TID: req-0000111122223333] [I] [ExpenseHandler:100] 业务返回: {\"code\":\"500\",\"msg\":\"预算余额不足\"}\n\
+[2026-12-05 08:10:25.591] [budget-sync-worker] [http-nio-8080-exec-19] [TID: req-7f562b62498c5c4e] [E] [ExpenseHandler:174] 第三方支付网关回调验签失败, orderNo=PAY2026120599182, remoteIp=192.168.10.55, code=SIGN_MISMATCH\n\
+[2026-12-05 08:11:02.104] [budget-sync-worker] [http-nio-8080-exec-03] [TID: req-9a112c8810aa3311] [E] [ExpenseHandler:174] 第三方支付网关回调验签失败, orderNo=PAY2026120599999, remoteIp=10.10.1.2, code=SIGN_MISMATCH\n\
+[2026-12-05 08:12:10.005] [budget-sync-worker] [http-nio-8080-exec-08] [TID: req-5c5c5c5c5c5c5c5c] [E] [ExpenseHandler:116] 调用预算接口失败: {\"code\":\"500\",\"msg\":\"预算余额不足\",\"billNo\":\"BX2026120500812\"}\n\
+[2026-12-05 08:12:45.999] [budget-sync-worker] [http-nio-8080-exec-09] [TID: req-6d6d6d6d6d6d6d6d] [E] [ExpenseHandler:116] 调用预算接口失败: {\"code\":\"500\",\"msg\":\"预算余额不足\",\"billNo\":\"BX2026120500999\"}\n";
+
+        let res = parse_raw_text(sample, "com.bosssoft", 20);
+        // INFO line must be ignored; 4 [E] lines cluster into 2 soft error clusters of count 2 each
+        assert_eq!(res.total_error_events, 4);
+        assert_eq!(res.clusters.len(), 2);
+
+        let sign_cluster = res
+            .clusters
+            .iter()
+            .find(|c| c.biz_code.as_deref() == Some("SIGN_MISMATCH"))
+            .expect("should find SIGN_MISMATCH cluster");
+        assert_eq!(sign_cluster.count, 2);
+        assert_eq!(sign_cluster.cluster_kind, "soft_biz_error");
+        assert_eq!(sign_cluster.source_location.as_deref(), Some("ExpenseHandler:174"));
+        assert!(!sign_cluster.message.starts_with("[2026-12-05"));
+        let bf = sign_cluster
+            .business_frame
+            .as_ref()
+            .expect("should synthesize frame from [ExpenseHandler:174]");
+        assert_eq!(bf.file_name, "ExpenseHandler.java");
+        assert_eq!(bf.line_number, Some(174));
+
+        let budget_cluster = res
+            .clusters
+            .iter()
+            .find(|c| c.biz_code.as_deref() == Some("500"))
+            .expect("should find code=500 cluster");
+        assert_eq!(budget_cluster.count, 2);
+        assert_eq!(budget_cluster.biz_msg.as_deref(), Some("预算余额不足"));
+        assert_eq!(budget_cluster.source_location.as_deref(), Some("ExpenseHandler:116"));
     }
 }

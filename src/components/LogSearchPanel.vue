@@ -840,11 +840,18 @@ async function inspectCluster(cluster: ErrorCluster) {
   }
 
   const shortExc = shortExceptionName(cluster.exceptionType);
-  const highlightQuery =
-    shortExc === "ApplicationErrorLog" || !shortExc.trim() ? "" : shortExc;
+  const isSoft =
+    cluster.clusterKind === "soft_biz_error" ||
+    cluster.clusterKind === "app_error" ||
+    shortExc === "ApplicationErrorLog";
+  const highlightQuery = isSoft
+    ? (cluster.bizCode?.trim() || cluster.sourceLocation?.trim() || "")
+    : !shortExc.trim()
+      ? ""
+      : shortExc;
   const locationLabel = cluster.businessFrame
     ? `${cluster.businessFrame.fileName}:${cluster.businessFrame.lineNumber ?? "?"}`
-    : "";
+    : (cluster.sourceLocation ?? "");
   const fileTargets: FileLineTarget[] = (cluster.fileSources ?? [])
     .filter((s) => Boolean(s.filePath) && s.occurrenceLines.length > 0)
     .map((s) => ({

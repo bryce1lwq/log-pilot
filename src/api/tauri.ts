@@ -16,6 +16,7 @@ import type {
   LogSearchResult,
   PreparedContext,
   ScanProgressEvent,
+  SoftErrorAnalysisSummary,
   StreamChunkEvent,
   TraceTimelineSummary,
 } from "../types";
@@ -313,6 +314,29 @@ export async function startGlobalAiTriage(
   channel.onmessage = onEvent;
   return invoke("start_global_ai_triage", {
     scanResult,
+    config,
+    onEvent: channel,
+  });
+}
+
+export async function prepareSoftErrorSummaryFromClusters(
+  scanResult: LogScanResult
+): Promise<SoftErrorAnalysisSummary> {
+  return invoke<SoftErrorAnalysisSummary>(
+    "prepare_soft_error_summary_from_clusters",
+    { scanResult }
+  );
+}
+
+export async function startSoftErrorAiSummary(
+  summary: SoftErrorAnalysisSummary,
+  config: AppConfig,
+  onEvent: (evt: StreamChunkEvent) => void
+): Promise<void> {
+  const channel = new Channel<StreamChunkEvent>();
+  channel.onmessage = onEvent;
+  return invoke("start_soft_error_ai_summary", {
+    summary,
     config,
     onEvent: channel,
   });

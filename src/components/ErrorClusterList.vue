@@ -56,9 +56,33 @@ const totalSummary = computed(() => {
 const keyword = ref("");
 type SortField = "count" | "lastSeen";
 type SortOrder = "desc" | "asc";
+type KindFilter = "all" | "stack" | "soft";
 
 const sortField = ref<SortField>("count");
 const sortOrder = ref<SortOrder>("desc");
+const kindFilter = ref<KindFilter>("all");
+
+function isSoftCluster(cluster: ErrorCluster): boolean {
+  return (
+    cluster.clusterKind === "soft_biz_error" ||
+    cluster.clusterKind === "app_error" ||
+    cluster.exceptionType === "ApplicationErrorLog"
+  );
+}
+
+const clusterCounts = computed(() => {
+  const clusters = props.scanResult?.clusters ?? [];
+  let stack = 0;
+  let soft = 0;
+  for (const c of clusters) {
+    if (isSoftCluster(c)) {
+      soft += 1;
+    } else {
+      stack += 1;
+    }
+  }
+  return { all: clusters.length, stack, soft };
+});
 
 const TIMESTAMP_PREFIX_RE = /^\d{4}-\d{2}-\d{2}/;
 
@@ -100,14 +124,22 @@ function compareLastSeen(a: string, b: string, dir: number): number {
 const filteredClusters = computed(() => {
   if (!props.scanResult) return [];
   const q = keyword.value.trim().toLowerCase();
+  const byKind = props.scanResult.clusters.filter((c) => {
+    if (kindFilter.value === "stack") return !isSoftCluster(c);
+    if (kindFilter.value === "soft") return isSoftCluster(c);
+    return true;
+  });
   const list = q
-    ? props.scanResult.clusters.filter(
+    ? byKind.filter(
         (c) =>
           c.exceptionType.toLowerCase().includes(q) ||
           c.message.toLowerCase().includes(q) ||
-          c.fingerprint.toLowerCase().includes(q)
+          c.fingerprint.toLowerCase().includes(q) ||
+          (c.bizCode?.toLowerCase().includes(q) ?? false) ||
+          (c.bizMsg?.toLowerCase().includes(q) ?? false) ||
+          (c.sourceLocation?.toLowerCase().includes(q) ?? false)
       )
-    : [...props.scanResult.clusters];
+    : [...byKind];
 
   const dir = sortOrder.value === "desc" ? -1 : 1;
   return list.sort((a, b) => {
@@ -382,9 +414,52 @@ function formatSize(bytes: number): string {
         <input
           v-model="keyword"
           type="text"
-          placeholder="筛选异常类型、类名或关键字..."
+          placeholder="筛选异常类型、业务码、类名或关键字..."
           class="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:border-sky-500 focus:outline-none"
         />
+      </div>
+
+      <!-- Kind Filter Tabs (shown when soft / non-stack errors are present) -->
+      <div
+        v-if="clusterCounts.soft > 0"
+        class="grid grid-cols-3 gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/80 p-0.5 text-[10.5px]"
+      >
+        <button
+          type="button"
+          class="rounded-md px-2 py-1 font-medium transition"
+          :class="
+            kindFilter === 'all'
+              ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-100'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          "
+          @click="kindFilter = 'all'"
+        >
+          全部 ({{ clusterCounts.all }})
+        </button>
+        <button
+          type="button"
+          class="rounded-md px-2 py-1 font-medium transition"
+          :class="
+            kindFilter === 'stack'
+              ? 'bg-white text-rose-700 shadow-sm dark:bg-slate-800 dark:text-rose-300'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          "
+          @click="kindFilter = 'stack'"
+        >
+          堆栈 ({{ clusterCounts.stack }})
+        </button>
+        <button
+          type="button"
+          class="rounded-md px-2 py-1 font-medium transition"
+          :class="
+            kindFilter === 'soft'
+              ? 'bg-white text-amber-700 shadow-sm dark:bg-slate-800 dark:text-amber-300'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          "
+          @click="kindFilter = 'soft'"
+        >
+          软报错 ({{ clusterCounts.soft }})
+        </button>
       </div>
 
       <div class="flex items-center justify-between gap-1.5 text-[11px]">
@@ -484,13 +559,44 @@ function formatSize(bytes: number): string {
         @keydown.space.prevent.self="emit('select', cluster)"
       >
         <div class="flex items-start justify-between gap-2">
-          <span class="truncate text-xs font-semibold text-rose-600 dark:text-rose-300">
+          <div
+            v-if="isSoftCluster(cluster)"
+            class="flex min-w-0 flex-wrap items-center gap-1.5"
+          >
+            <span
+              class="shrink-0 rounded border border-amber-400/50 bg-amber-100/90 dark:border-amber-500/35 dark:bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+            >
+              {{ cluster.clusterKind === "soft_biz_error" ? "业务软报错" : "非堆栈报错" }}
+            </span>
+            <span
+              v-if="cluster.bizCode"
+              class="max-w-[140px] truncate rounded border border-orange-300/70 bg-orange-50 dark:border-orange-500/35 dark:bg-orange-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-orange-700 dark:text-orange-300"
+              :title="`业务错误码: ${cluster.bizCode}`"
+            >
+              code: {{ cluster.bizCode }}
+            </span>
+            <span
+              v-else
+              class="truncate text-xs font-semibold text-amber-700 dark:text-amber-300"
+            >
+              {{ cluster.sourceLocation || shortException(cluster.exceptionType) }}
+            </span>
+          </div>
+          <span
+            v-else
+            class="truncate text-xs font-semibold text-rose-600 dark:text-rose-300"
+          >
             {{ shortException(cluster.exceptionType) }}
           </span>
           <button
             type="button"
             :title="`在日志关键字检索中查看这 ${cluster.count} 条报错及上下文`"
-            class="group/badge inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35"
+            class="group/badge inline-flex shrink-0 items-center gap-0.5 rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold transition"
+            :class="
+              isSoftCluster(cluster)
+                ? 'border-amber-300/90 dark:border-amber-500/35 bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 hover:border-amber-500 hover:bg-amber-200 dark:hover:border-amber-400/70 dark:hover:bg-amber-500/35'
+                : 'border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35'
+            "
             @click.stop="emit('inspect-in-search', cluster)"
           >
             <span>×{{ cluster.count }}</span>
@@ -506,18 +612,33 @@ function formatSize(bytes: number): string {
         >
           {{ cluster.businessFrame.fileName }}:{{
             cluster.businessFrame.lineNumber ?? "?"
+          }}{{
+            cluster.businessFrame.methodName
+              ? ` · ${cluster.businessFrame.methodName}()`
+              : ""
           }}
-          · {{ cluster.businessFrame.methodName }}()
+        </p>
+        <p
+          v-else-if="cluster.sourceLocation"
+          class="mt-1 truncate font-mono text-[11px] text-sky-600 dark:text-sky-300"
+        >
+          {{ cluster.sourceLocation }}
         </p>
 
         <p class="mt-1 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-400">
-          {{ cluster.message || cluster.fingerprint }}
+          {{ (isSoftCluster(cluster) ? cluster.bizMsg || cluster.message : cluster.message) || cluster.fingerprint }}
         </p>
 
         <div class="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-slate-500">
           <div class="flex items-center gap-1.5 min-w-0">
             <Clock class="h-3 w-3 shrink-0" />
             <span class="truncate">{{ cluster.lastSeen }}</span>
+            <span
+              v-if="isSoftCluster(cluster) && cluster.logLevel"
+              class="shrink-0 rounded bg-slate-200/80 dark:bg-slate-800 px-1 py-0.2 font-mono text-[9.5px] font-semibold text-slate-600 dark:text-slate-400"
+            >
+              {{ cluster.logLevel }}
+            </span>
           </div>
           <span
             v-if="

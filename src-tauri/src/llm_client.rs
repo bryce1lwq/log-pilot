@@ -1,9 +1,10 @@
 use crate::models::{
     AiSearchFilterResult, AppConfig, ChatMessage, ErrorCluster, LlmModelsResult, LlmTestResult,
-    LogScanResult, PreparedContext, SearchGroundingMeta, SqlGuardReport, StreamChunkEvent,
-    TraceTimelineSummary,
+    LogScanResult, PreparedContext, SearchGroundingMeta, SoftErrorAnalysisSummary, SqlGuardReport,
+    StreamChunkEvent, TraceTimelineSummary,
 };
 use crate::sanitizer;
+use crate::soft_error;
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::json;
@@ -99,14 +100,40 @@ pub fn build_prompt(
         trimmed_custom.to_string()
     };
 
+    let is_soft = soft_error::is_soft_cluster(cluster);
+    let soft_extra = if is_soft {
+        let mut lines = String::new();
+        lines.push_str("- 报错形态：非堆栈类软报错 / 业务失败日志（无 Java Exception 异常堆栈，请重点结合业务错误码、载荷字段与定位到的源码分支逻辑进行分析）\n");
+        if let Some(ref code) = cluster.biz_code {
+            lines.push_str(&format!("- 识别业务错误码：{code}\n"));
+        }
+        if let Some(ref loc) = cluster.source_location {
+            lines.push_str(&format!("- 日志输出代码位置：{loc}\n"));
+        }
+        if !cluster.log_level.is_empty() {
+            lines.push_str(&format!("- 日志级别：{}\n", cluster.log_level));
+        }
+        lines
+    } else {
+        String::new()
+    };
+
+    let sample_section_title = if is_soft {
+        "### 已脱敏报错日志与业务载荷"
+    } else {
+        "### 已脱敏报错堆栈"
+    };
+
     let mut user_prompt = format!(
-        "### 异常摘要\n- 异常类型：{}\n- 异常信息：{}\n- 聚合出现次数：{} 次（时间范围：{} ~ {}）\n- TraceId 样本：{}\n\n### 已脱敏报错堆栈\n```text\n{}\n```\n",
+        "### 异常摘要\n- 异常类型：{}\n- 异常信息：{}\n{}- 聚合出现次数：{} 次（时间范围：{} ~ {}）\n- TraceId 样本：{}\n\n{}\n```text\n{}\n```\n",
         cluster.exception_type,
         cluster.message,
+        soft_extra,
         cluster.count,
         cluster.first_seen,
         cluster.last_seen,
         cluster.sample_trace_id.as_deref().unwrap_or("无"),
+        sample_section_title,
         ctx.sanitized.sanitized_text
     );
 
@@ -960,6 +987,223 @@ where
         top1,
         top2,
         top3
+    );
+
+    emit_offline_markdown(&demo_markdown, emit).await
+}
+
+pub const SOFT_ERROR_SUMMARY_SYSTEM_PROMPT: &str = r#"你是资深 Java 政企财务/业务系统排障专家与接口稳定性分析师。
+请严格基于用户提供的【本机已脱敏的非堆栈软报错与业务失败码聚合统计】（包含业务错误码、典型失败文案、出现频次与占比、日志输出位置、典型 TraceId 与业务单据线索、已脱敏典型样本），进行系统性的业务异常归纳与根因分流，严禁凭空编造未出现在清单中的错误码或数据。
+
+请使用清晰的中文 Markdown，按以下 4 个章节输出：
+## 1. 业务错误码与失败原因分布总览
+用 Markdown 表格汇总主要业务失败类型（建议将文案略有差异但本质相同的条目在表中合并解读），列包含：`业务错误码` | `语义归并原因` | `频次（占比）` | `来源位置` | `性质判定（业务校验拦截 / 系统或下游异常）`。
+
+## 2. 业务拦截 vs 系统异常分流研判
+- **真实系统/集成异常（需研发/运维立即排查）**：如验签失败、下游接口异常、基础配置缺失、状态流转冲突等，说明疑似根因与重点核查方向；
+- **预期内业务校验拦截（需业务/实施核对数据）**：如预算余额不足、单据重复提交、权限不足等，说明高频触发可能背后的批量操作或配置问题。
+
+## 3. 典型单据线索与爆发特征
+梳理受影响的高频业务模块、爆发时间窗、典型单据号/业务主键与 TraceId 抽样线索，指出最值得优先顺着 TraceId 追踪的 1~2 条请求。
+
+## 4. 处置建议与一键可发群《业务软报错排查简报》
+先给出 2~3 条可落地的排查或代码改进建议（如补充更明确的错误码、增加防御性校验），再在下方使用 Markdown 引用块（每行以 `>` 开头）输出一段紧凑、可直接复制到沟通群的《业务异常归纳简报》。"#;
+
+pub fn build_soft_error_summary_prompt(summary: &SoftErrorAnalysisSummary) -> (String, String) {
+    let mut user_prompt = format!(
+        "### 软报错统计范围\n- 分析范围：{}\n- 扫描日志行数：{} 行 | 识别非堆栈/软报错总数：{} 条\n- 聚合失败分组：{} 组 | 独立业务错误码：{} 个 | 时间跨度：{} ~ {}\n- 本地敏感信息已脱敏：{} 处{}\n\n### 高频非堆栈软报错分组清单（已脱敏）\n",
+        summary.scope_label,
+        summary.total_scanned_lines,
+        summary.total_soft_errors,
+        summary.unique_groups,
+        summary.unique_biz_codes,
+        summary.first_timestamp,
+        summary.last_timestamp,
+        summary.sanitized_hits,
+        if summary.truncated {
+            "（已按频次截取 Top 高频分组）"
+        } else {
+            ""
+        }
+    );
+
+    for (idx, g) in summary.groups.iter().enumerate() {
+        let code_str = g.biz_code.as_deref().unwrap_or("无明确错误码");
+        let loc_str = g.source_location.as_deref().unwrap_or("未知位置");
+        let trace_str = if g.sample_trace_ids.is_empty() {
+            "无".to_string()
+        } else {
+            g.sample_trace_ids.join(", ")
+        };
+        let keys_str = if g.sample_biz_keys.is_empty() {
+            "无".to_string()
+        } else {
+            g.sample_biz_keys.join(", ")
+        };
+
+        user_prompt.push_str(&format!(
+            "{}. **[{}]** `{}` | 出现 **{} 次** ({:.1}%) | 级别：`{}` | 位置：`{}` | 时间：`{} ~ {}`\n   - 典型失败信息：{}\n   - TraceId 线索：{} | 单据/业务键线索：{}\n",
+            idx + 1,
+            code_str,
+            g.key,
+            g.count,
+            g.ratio,
+            g.log_level,
+            loc_str,
+            g.first_seen,
+            g.last_seen,
+            g.biz_msg,
+            trace_str,
+            keys_str
+        ));
+        if let Some(sample) = g.sanitized_samples.first() {
+            let clipped: String = sample.chars().take(320).collect();
+            user_prompt.push_str(&format!("   - 脱敏日志样本：`{}`\n", clipped));
+        }
+    }
+
+    (
+        SOFT_ERROR_SUMMARY_SYSTEM_PROMPT.to_string(),
+        user_prompt,
+    )
+}
+
+pub async fn stream_soft_error_summary<F>(
+    config: &AppConfig,
+    summary: &SoftErrorAnalysisSummary,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    if summary.groups.is_empty() {
+        return Err("当前范围内未识别到非堆栈软报错或业务失败记录".to_string());
+    }
+
+    let is_local_ollama = is_local_endpoint(&config.api_base_url);
+    if config.api_key.trim().is_empty() && !is_local_ollama {
+        return run_offline_soft_error_demo_stream(summary, emit).await;
+    }
+
+    let (system_prompt, user_prompt) = build_soft_error_summary_prompt(summary);
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    stream_chat_messages(config, messages, emit).await
+}
+
+async fn run_offline_soft_error_demo_stream<F>(
+    summary: &SoftErrorAnalysisSummary,
+    emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(StreamChunkEvent),
+{
+    let mut table_rows = String::new();
+    for g in summary.groups.iter().take(10) {
+        let code = g.biz_code.as_deref().unwrap_or("无业务码");
+        let loc = g.source_location.as_deref().unwrap_or("-");
+        let msg_short: String = g.biz_msg.replace('|', "\\|").chars().take(60).collect();
+        let nature = if g.biz_msg.contains("不足")
+            || g.biz_msg.contains("重复")
+            || g.biz_msg.contains("校验")
+            || g.biz_msg.contains("锁定")
+        {
+            "业务校验拦截"
+        } else {
+            "系统/集成异常"
+        };
+        table_rows.push_str(&format!(
+            "| `{code}` | {msg_short} | {} ({:.1}%) | `{loc}` | {nature} |\n",
+            g.count, g.ratio
+        ));
+    }
+
+    let top1 = summary
+        .groups
+        .first()
+        .map(|g| {
+            format!(
+                "`{}`（{} 次，{:.1}%）",
+                g.biz_code
+                    .as_deref()
+                    .or(g.source_location.as_deref())
+                    .unwrap_or("非堆栈报错"),
+                g.count,
+                g.ratio
+            )
+        })
+        .unwrap_or_else(|| "无".to_string());
+
+    let sample_clues: Vec<String> = summary
+        .groups
+        .iter()
+        .take(3)
+        .filter_map(|g| {
+            let mut parts = Vec::new();
+            if let Some(tid) = g.sample_trace_ids.first() {
+                parts.push(format!("TraceId=`{tid}`"));
+            }
+            if !g.sample_biz_keys.is_empty() {
+                parts.push(format!("单据线索=`{}`", g.sample_biz_keys.join(", ")));
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "- **{}**（{}）：{}",
+                    g.biz_code.as_deref().unwrap_or("无业务码"),
+                    g.source_location.as_deref().unwrap_or("未知位置"),
+                    parts.join(" · ")
+                ))
+            }
+        })
+        .collect();
+
+    let clues_block = if sample_clues.is_empty() {
+        "- 当前样本中暂未抽取到明确单据号或 TraceId，可点击上方分组直达日志上下文核对入参。".to_string()
+    } else {
+        sample_clues.join("\n")
+    };
+
+    let demo_markdown = format!(
+        r#"> 💡 **当前为离线演示模式**（未配置 API Key 时自动启用；本地已完成全部业务码聚合与脱敏，配置大模型后将执行跨文案语义归并与深度根因研判）。
+
+## 1. 业务错误码与失败原因分布总览
+
+| 业务错误码 | 典型失败原因 | 频次（占比） | 来源位置 | 性质判定 |
+| --- | --- | --- | --- | --- |
+{table_rows}
+## 2. 业务拦截 vs 系统异常分流研判
+- **系统 / 外部集成异常（优先排查）**：涉及验签失败、网关/下游返回异常、空值或状态冲突的记录应优先点开上方对应分组，直接定位到输出日志的源码行（如 `ExpenseHandler`）核对参数拼装与密钥/基础配置。
+- **业务规则校验拦截（核对数据与批量任务）**：若某错误码（如余额不足、重复提交）在短时间内高频爆发，需重点确认是否存在定时任务重复重试、前端未防抖或基础预算额度未初始化。
+
+## 3. 典型单据线索与爆发特征
+本次统计跨度 **{} ~ {}**，累计识别 **{} 条**非堆栈软报错，聚合为 **{} 组**（含 **{} 个**独立业务码），优先排查线索如下：
+{clues_block}
+
+## 4. 处置建议与一键可发群《业务软报错排查简报》
+1. **源码直达**：在左侧异常列表点击对应「非堆栈/软报错」卡片，系统已自动按日志头中的 `类名:行号` 匹配本地 Java 源码与关联 DDL。
+2. **链路核实**：点击上方任意 `TraceId` 芯片即可发起全链路因果分析，还原失败前序入参与 SQL。
+
+> 【LogPilot 业务软报错归纳简报】
+> - 分析范围：{}（扫描 {} 行，识别 {} 条非堆栈软报错，聚合 {} 组 / {} 个独立业务码）。
+> - Top 1 高频项：{}，时间跨度 {} ~ {}。
+> - 排查建议：先区分验签/接口类系统异常与余额/校验类业务拦截，结合上述 TraceId 与单据线索核实首条报错入参。"#,
+        summary.first_timestamp,
+        summary.last_timestamp,
+        summary.total_soft_errors,
+        summary.unique_groups,
+        summary.unique_biz_codes,
+        summary.scope_label,
+        summary.total_scanned_lines,
+        summary.total_soft_errors,
+        summary.unique_groups,
+        summary.unique_biz_codes,
+        top1,
+        summary.first_timestamp,
+        summary.last_timestamp
     );
 
     emit_offline_markdown(&demo_markdown, emit).await
@@ -2213,6 +2457,11 @@ DELETE FROM t_expense_bill WHERE id = 1;
             frames: vec![],
             raw_sample: "java.lang.NullPointerException".to_string(),
             occurrence_lines: vec![1, 5, 10],
+            cluster_kind: "stack_exception".to_string(),
+            log_level: "ERROR".to_string(),
+            biz_code: None,
+            biz_msg: None,
+            source_location: None,
         };
         let ctx = PreparedContext {
             sanitized: crate::models::SanitizeResult {

@@ -6,13 +6,14 @@ mod log_parser;
 mod log_searcher;
 mod models;
 mod sanitizer;
+mod soft_error;
 mod store;
 
 use models::{
     AiSearchFilterResult, AppConfig, ChatMessage, DemoWorkspaceInfo, DiagnosisCase, ErrorCluster,
     ExportLogResult, FileLineTarget, LlmModelsResult, LlmTestResult, LogContextResult,
-    LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent, StreamChunkEvent,
-    TraceTimelineSummary,
+    LogScanResult, LogSearchResult, PreparedContext, ScanProgressEvent, SoftErrorAnalysisSummary,
+    StreamChunkEvent, TraceTimelineSummary,
 };
 use std::path::PathBuf;
 use tauri::ipc::Channel;
@@ -464,6 +465,33 @@ async fn start_global_ai_triage(
 }
 
 #[tauri::command]
+fn prepare_soft_error_summary_from_clusters(
+    scan_result: LogScanResult,
+) -> SoftErrorAnalysisSummary {
+    soft_error::build_summary_from_clusters(&scan_result)
+}
+
+#[tauri::command]
+async fn start_soft_error_ai_summary(
+    summary: SoftErrorAnalysisSummary,
+    config: AppConfig,
+    on_event: Channel<StreamChunkEvent>,
+) -> Result<(), String> {
+    let res = llm_client::stream_soft_error_summary(&config, &summary, |evt| {
+        let _ = on_event.send(evt);
+    })
+    .await;
+
+    if let Err(err) = res {
+        let _ = on_event.send(StreamChunkEvent::Error {
+            message: err.clone(),
+        });
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn list_cases(app: AppHandle) -> Result<Vec<DiagnosisCase>, String> {
     let dir = get_app_dir(&app)?;
     Ok(store::list_cases(&dir))
@@ -522,6 +550,8 @@ pub fn run() {
             start_trace_ai_analysis,
             generate_ai_search_filter,
             start_global_ai_triage,
+            prepare_soft_error_summary_from_clusters,
+            start_soft_error_ai_summary,
             list_cases,
             save_case,
             delete_case,

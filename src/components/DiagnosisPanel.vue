@@ -22,11 +22,16 @@ import {
   FileDiff,
   MessageCircle,
   FlaskConical,
+  Layers,
+  Share2,
+  RefreshCw,
 } from "lucide-vue-next";
+import SoftErrorSummaryBody from "./SoftErrorSummaryBody.vue";
 import type {
   DiagnosisFollowupTurn,
   ErrorCluster,
   PreparedContext,
+  SoftErrorAnalysisSummary,
   SqlGuardReport,
 } from "../types";
 
@@ -70,6 +75,12 @@ const props = defineProps<{
   sqlGuard: SqlGuardReport | null;
   followups: DiagnosisFollowupTurn[];
   followupLoading: boolean;
+  softErrorCount?: number;
+  softPreparing?: boolean;
+  softAnalyzing?: boolean;
+  softSummary?: SoftErrorAnalysisSummary | null;
+  softMarkdown?: string;
+  softError?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -79,15 +90,133 @@ const emit = defineEmits<{
   (e: "track-trace-id", traceId: string): void;
   (e: "ask-followup", question: string): void;
   (e: "clear-followups"): void;
+  (e: "open-soft-tab"): void;
+  (e: "run-soft-ai"): void;
+  (e: "select-cluster-id", clusterId: string): void;
+  (e: "search-keyword", keyword: string): void;
+  (e: "analyze-trace", traceId: string): void;
 }>();
 
-const activeTab = ref<"ai" | "code" | "ddl" | "stack">("ai");
+type DiagnosisTab = "ai" | "soft" | "code" | "ddl" | "stack";
+const activeTab = ref<DiagnosisTab>("ai");
 const showSanitizedDetail = ref(false);
 const copiedSqlKey = ref<string | null>(null);
+const copiedJson = ref(false);
+const copiedSoftBrief = ref(false);
+const copiedSoftFull = ref(false);
 const copiedTurnId = ref<string | null>(null);
 const savedHint = ref(false);
 const followupInput = ref("");
 const bodyScrollRef = ref<HTMLElement | null>(null);
+
+function switchTab(tab: DiagnosisTab) {
+  activeTab.value = tab;
+  if (tab === "soft") {
+    emit("open-soft-tab");
+  }
+}
+
+defineExpose({
+  switchTab,
+});
+
+const extractedSoftBrief = computed(() => {
+  const md = props.softMarkdown ?? "";
+  if (!md) return "";
+  const idx = md.search(/业务软报错排查简报|业务异常归纳简报|排查简报/);
+  const section = idx >= 0 ? md.slice(idx) : md;
+  const quoteLines = section
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith(">"))
+    .map((line) => line.replace(/^>\s?/, ""));
+  const joined = quoteLines.join("\n").trim();
+  return joined || md.trim();
+});
+
+async function copySoftBrief() {
+  if (!extractedSoftBrief.value) return;
+  await navigator.clipboard.writeText(extractedSoftBrief.value);
+  copiedSoftBrief.value = true;
+  setTimeout(() => {
+    copiedSoftBrief.value = false;
+  }, 1500);
+}
+
+async function copySoftFull() {
+  if (!props.softMarkdown) return;
+  await navigator.clipboard.writeText(props.softMarkdown);
+  copiedSoftFull.value = true;
+  setTimeout(() => {
+    copiedSoftFull.value = false;
+  }, 1500);
+}
+
+const isSoftCluster = computed(() => {
+  const c = props.cluster;
+  if (!c) return false;
+  return (
+    c.clusterKind === "soft_biz_error" ||
+    c.clusterKind === "app_error" ||
+    c.exceptionType === "ApplicationErrorLog"
+  );
+});
+
+const formattedSanitizedJson = computed<string | null>(() => {
+  const raw = props.context?.sanitized.sanitizedText;
+  if (!raw || !raw.includes("{")) return null;
+  let i = 0;
+  while (i < raw.length) {
+    const start = raw.indexOf("{", i);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = start; j < raw.length && j - start < 16000; j++) {
+      const ch = raw[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end > start) {
+      const candidate = raw.slice(start, end + 1);
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object") {
+          return JSON.stringify(parsed, null, 2);
+        }
+      } catch {
+        // try next object
+      }
+      i = end + 1;
+    } else {
+      i = start + 1;
+    }
+  }
+  return null;
+});
+
+async function copyFormattedJson() {
+  if (!formattedSanitizedJson.value) return;
+  await navigator.clipboard.writeText(formattedSanitizedJson.value);
+  copiedJson.value = true;
+  setTimeout(() => {
+    copiedJson.value = false;
+  }, 1500);
+}
 
 const canFollowup = computed(
   () =>
@@ -155,6 +284,15 @@ function handleFollowupKeydown(e: KeyboardEvent) {
 }
 
 watch(
+  () => [activeTab.value, props.softSummary, props.softPreparing] as const,
+  ([tab, summary, prep]) => {
+    if (tab === "soft" && !summary && !prep && props.cluster) {
+      emit("open-soft-tab");
+    }
+  }
+);
+
+watch(
   () => props.followups.length,
   async (nextLen, prevLen) => {
     if (nextLen > prevLen && activeTab.value === "ai") {
@@ -191,14 +329,35 @@ watch(
       >
         <div class="flex items-start justify-between gap-4">
           <div class="min-w-0">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                v-if="isSoftCluster"
+                class="shrink-0 rounded-md border border-amber-400/50 bg-amber-100/90 dark:border-amber-500/35 dark:bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300"
+              >
+                {{ cluster.clusterKind === "soft_biz_error" ? "业务软报错" : "非堆栈报错" }}
+              </span>
+              <span
+                v-if="cluster.bizCode"
+                class="shrink-0 rounded-md border border-orange-300/70 bg-orange-50 dark:border-orange-500/35 dark:bg-orange-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-orange-700 dark:text-orange-300"
+              >
+                code: {{ cluster.bizCode }}
+              </span>
               <h2 class="truncate text-sm font-bold text-slate-900 dark:text-slate-100">
-                {{ cluster.exceptionType }}
+                {{
+                  isSoftCluster && cluster.bizMsg
+                    ? cluster.bizMsg
+                    : cluster.exceptionType
+                }}
               </h2>
               <button
                 type="button"
                 :title="`在日志关键字检索中查看全部 ${cluster.count} 次报错及上下文`"
-                class="group inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35"
+                class="group inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold transition"
+                :class="
+                  isSoftCluster
+                    ? 'border-amber-300/90 dark:border-amber-500/35 bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 hover:border-amber-500 hover:bg-amber-200 dark:hover:border-amber-400/70 dark:hover:bg-amber-500/35'
+                    : 'border-rose-200/80 dark:border-rose-500/30 bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 hover:border-rose-400 hover:bg-rose-200 dark:hover:border-rose-400/70 dark:hover:bg-rose-500/35'
+                "
                 @click="emit('inspect-in-search', cluster)"
               >
                 <span>出现 {{ cluster.count }} 次</span>
@@ -206,6 +365,12 @@ watch(
                   class="h-3 w-3 opacity-75 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
                 />
               </button>
+              <span
+                v-if="isSoftCluster && cluster.sourceLocation"
+                class="shrink-0 rounded border border-sky-300/60 dark:border-sky-500/35 bg-sky-50 dark:bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300"
+              >
+                {{ cluster.sourceLocation }}
+              </span>
               <button
                 v-if="cluster.sampleTraceId"
                 type="button"
@@ -226,27 +391,79 @@ watch(
           </div>
 
           <div class="flex shrink-0 items-center gap-2">
-            <button
-              v-if="markdownReport && !diagnosing"
-              class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
-              @click="handleSaveCase"
-            >
-              <Check v-if="savedHint" class="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
-              <BookmarkPlus v-else class="h-3.5 w-3.5" />
-              {{ savedHint ? "已沉淀至案例库" : "沉淀案例" }}
-            </button>
-            <button
-              :disabled="preparing || diagnosing"
-              class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-              @click="
-                activeTab = 'ai';
-                emit('diagnose');
-              "
-            >
-              <Loader2 v-if="diagnosing" class="h-3.5 w-3.5 animate-spin" />
-              <Sparkles v-else class="h-3.5 w-3.5" />
-              {{ diagnosing ? "AI 诊断中..." : "开始 AI 诊断" }}
-            </button>
+            <template v-if="activeTab === 'soft'">
+              <button
+                v-if="softMarkdown && !softAnalyzing"
+                type="button"
+                title="一键复制《业务软报错排查简报》发群或写日报"
+                class="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25"
+                @click="copySoftBrief"
+              >
+                <Check v-if="copiedSoftBrief" class="h-3.5 w-3.5 text-emerald-500" />
+                <Share2 v-else class="h-3.5 w-3.5" />
+                {{ copiedSoftBrief ? "已复制简报" : "复制发群简报" }}
+              </button>
+              <button
+                v-if="softMarkdown && !softAnalyzing"
+                type="button"
+                class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                @click="copySoftFull"
+              >
+                <Check v-if="copiedSoftFull" class="h-3.5 w-3.5 text-emerald-500" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                {{ copiedSoftFull ? "已复制" : "复制全文" }}
+              </button>
+              <button
+                type="button"
+                :disabled="
+                  softPreparing ||
+                  softAnalyzing ||
+                  !(softSummary && softSummary.groups.length > 0)
+                "
+                class="flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                @click="emit('run-soft-ai')"
+              >
+                <Loader2 v-if="softAnalyzing" class="h-3.5 w-3.5 animate-spin" />
+                <RefreshCw v-else-if="softMarkdown" class="h-3.5 w-3.5" />
+                <Layers v-else class="h-3.5 w-3.5" />
+                {{
+                  softAnalyzing
+                    ? "AI 归纳中..."
+                    : softMarkdown
+                      ? "重新 AI 归纳"
+                      : "开始 AI 业务归纳"
+                }}
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="markdownReport && !diagnosing"
+                class="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                @click="handleSaveCase"
+              >
+                <Check v-if="savedHint" class="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+                <BookmarkPlus v-else class="h-3.5 w-3.5" />
+                {{ savedHint ? "已沉淀至案例库" : "沉淀案例" }}
+              </button>
+              <button
+                :disabled="preparing || diagnosing"
+                class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                @click="
+                  activeTab = 'ai';
+                  emit('diagnose');
+                "
+              >
+                <Loader2 v-if="diagnosing" class="h-3.5 w-3.5 animate-spin" />
+                <Sparkles v-else class="h-3.5 w-3.5" />
+                {{
+                  diagnosing
+                    ? "AI 诊断中..."
+                    : isSoftCluster
+                      ? "开始 AI 单类诊断"
+                      : "开始 AI 堆栈诊断"
+                }}
+              </button>
+            </template>
           </div>
         </div>
 
@@ -292,58 +509,102 @@ watch(
 
       <!-- Tabs -->
       <div
-        class="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-5 pt-2 text-xs shrink-0"
+        class="flex items-center gap-1 overflow-x-auto border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-5 pt-2 text-xs shrink-0"
       >
         <button
-          class="border-b-2 px-3 py-2 font-medium transition"
+          type="button"
+          title="针对当前选中的异常堆栈与定位源码进行 AI 根因诊断"
+          class="inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'ai'
               ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
-          @click="activeTab = 'ai'"
+          @click="switchTab('ai')"
         >
-          AI 诊断报告
+          <Sparkles class="h-3.5 w-3.5" />
+          AI 堆栈异常诊断
         </button>
         <button
-          class="border-b-2 px-3 py-2 font-medium transition"
+          type="button"
+          title="汇总非堆栈类软报错与业务失败码分布，AI 归纳根因与单据线索"
+          class="inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 font-medium transition"
+          :class="
+            activeTab === 'soft'
+              ? 'border-amber-500 text-amber-700 dark:border-amber-400 dark:text-amber-300'
+              : 'border-transparent text-slate-500 hover:text-amber-700 dark:text-slate-400 dark:hover:text-amber-300'
+          "
+          @click="switchTab('soft')"
+        >
+          <Layers class="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+          <span>AI 业务异常归纳（软报错）</span>
+          <span
+            v-if="(softErrorCount ?? 0) > 0"
+            class="rounded-full bg-amber-100 dark:bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+          >
+            {{ softErrorCount }}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="shrink-0 border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'code'
               ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
-          @click="activeTab = 'code'"
+          @click="switchTab('code')"
         >
           定位源码 ({{ context?.codeSnippets.length ?? 0 }})
         </button>
         <button
-          class="border-b-2 px-3 py-2 font-medium transition"
+          type="button"
+          class="shrink-0 border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'ddl'
               ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
-          @click="activeTab = 'ddl'"
+          @click="switchTab('ddl')"
         >
           关联表 DDL ({{ context?.ddlMatches.length ?? 0 }})
         </button>
         <button
-          class="border-b-2 px-3 py-2 font-medium transition"
+          type="button"
+          class="shrink-0 border-b-2 px-3 py-2 font-medium transition"
           :class="
             activeTab === 'stack'
               ? 'border-sky-500 text-sky-600 dark:border-sky-400 dark:text-sky-300'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
           "
-          @click="activeTab = 'stack'"
+          @click="switchTab('stack')"
         >
-          脱敏堆栈对比
+          {{ isSoftCluster ? "脱敏日志与载荷" : "脱敏堆栈对比" }}
         </button>
       </div>
 
       <!-- Body -->
       <div ref="bodyScrollRef" class="flex-1 overflow-y-auto p-5">
+        <!-- Tab: Soft Error AI Summary (independent of single-cluster preparing state) -->
+        <SoftErrorSummaryBody
+          v-if="activeTab === 'soft'"
+          :preparing="Boolean(softPreparing)"
+          :analyzing="Boolean(softAnalyzing)"
+          :summary="softSummary ?? null"
+          :markdown="softMarkdown ?? ''"
+          :error="softError ?? null"
+          :show-start-prompt="true"
+          @start-ai="emit('run-soft-ai')"
+          @select-cluster-id="
+            activeTab = 'ai';
+            emit('select-cluster-id', $event);
+          "
+          @search-keyword="emit('search-keyword', $event)"
+          @analyze-trace="emit('analyze-trace', $event)"
+        />
+
         <div
-          v-if="preparing"
+          v-else-if="preparing"
           class="flex items-center justify-center py-16 text-xs text-slate-500 dark:text-slate-400"
         >
           <Loader2 class="mr-2 h-4 w-4 animate-spin text-sky-500 dark:text-sky-400" />
@@ -684,6 +945,29 @@ watch(
               <Eye v-else class="h-3.5 w-3.5" />
               {{ showSanitizedDetail ? "仅看脱敏后" : "对比原始堆栈" }}
             </button>
+          </div>
+
+          <div
+            v-if="formattedSanitizedJson"
+            class="overflow-hidden rounded-xl border border-amber-500/30 bg-white dark:bg-slate-950"
+          >
+            <div
+              class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-amber-50 dark:bg-amber-500/10 px-3.5 py-2 text-xs font-semibold text-amber-800 dark:text-amber-300"
+            >
+              <span>业务 JSON 载荷美化预览（已脱敏）</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100/70 dark:hover:bg-amber-500/20"
+                @click="copyFormattedJson"
+              >
+                <Check v-if="copiedJson" class="h-3 w-3 text-emerald-500" />
+                <Copy v-else class="h-3 w-3" />
+                {{ copiedJson ? "已复制 JSON" : "复制 JSON" }}
+              </button>
+            </div>
+            <pre
+              class="max-h-72 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200"
+            >{{ formattedSanitizedJson }}</pre>
           </div>
 
           <div
