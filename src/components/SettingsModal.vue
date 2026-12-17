@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   FolderOpen,
   FileCode2,
@@ -169,6 +169,20 @@ let fetchModelsSeq = 0;
 
 const defaultPromptCache = ref<string>("");
 const loadingDefaultPrompt = ref(false);
+const justSaved = ref(false);
+let justSavedTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearJustSaved() {
+  justSaved.value = false;
+  if (justSavedTimer) {
+    clearTimeout(justSavedTimer);
+    justSavedTimer = null;
+  }
+}
+
+onBeforeUnmount(() => {
+  clearJustSaved();
+});
 
 const currentNavMeta = computed(
   () => NAV_ITEMS.find((item) => item.id === activeTab.value) ?? NAV_ITEMS[0]
@@ -251,6 +265,7 @@ watch(
       form.value = cloneConfig(props.config);
       baselineSnapshot.value = serializeEditableFields(form.value);
       syncEditingSelection();
+      clearJustSaved();
       testResult.value = null;
       testError.value = null;
       modelsError.value = null;
@@ -259,10 +274,17 @@ watch(
         fetchRemoteModels(true);
       }
     } else {
+      clearJustSaved();
       applyTheme(props.config.theme, false);
     }
   }
 );
+
+watch(hasUnsavedChanges, (dirty) => {
+  if (dirty && justSaved.value) {
+    clearJustSaved();
+  }
+});
 
 watch(
   () => [form.value.apiBaseUrl, form.value.apiKey],
@@ -470,7 +492,7 @@ function handleSave() {
     Math.max(5, Number(form.value.maxClusters) || 50)
   );
 
-  emit("save", {
+  const nextConfig: AppConfig = {
     ...form.value,
     maxClusters: clampedMaxClusters,
     projectPath: primaryProject?.projectPath ?? "",
@@ -487,8 +509,19 @@ function handleSave() {
     theme: nextTheme,
     customPrompt: form.value.customPrompt.trim(),
     autoCheckUpdate: props.config.autoCheckUpdate ?? true,
-  });
-  emit("close");
+  };
+
+  emit("save", nextConfig);
+  form.value = cloneConfig(nextConfig);
+  baselineSnapshot.value = serializeEditableFields(form.value);
+  syncEditingSelection();
+
+  clearJustSaved();
+  justSaved.value = true;
+  justSavedTimer = setTimeout(() => {
+    justSaved.value = false;
+    justSavedTimer = null;
+  }, 2200);
 }
 </script>
 
@@ -1077,6 +1110,13 @@ function handleSave() {
                 <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
                 有未保存的配置修改
               </span>
+              <span
+                v-else-if="justSaved"
+                class="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
+              >
+                <CheckCircle2 class="h-3.5 w-3.5" />
+                配置已保存，可继续修改其他设置
+              </span>
               <span v-else-if="activeTab === 'about'">
                 「启动时自动检查更新」开关切换后立即生效
               </span>
@@ -1089,15 +1129,20 @@ function handleSave() {
                   class="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   @click="handleCancel"
                 >
-                  取消
+                  {{ hasUnsavedChanges ? "取消" : "关闭" }}
                 </button>
                 <button
                   type="button"
-                  class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                  class="flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-medium text-white transition"
+                  :class="
+                    justSaved && !hasUnsavedChanges
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-sky-600 hover:bg-sky-500'
+                  "
                   @click="handleSave"
                 >
                   <Check class="h-3.5 w-3.5" />
-                  保存配置
+                  {{ justSaved && !hasUnsavedChanges ? "已保存" : "保存配置" }}
                 </button>
               </template>
               <button
