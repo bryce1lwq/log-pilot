@@ -1101,6 +1101,8 @@ const linePayloadKindMap = computed<Map<number, PayloadKind>>(() => {
   return map;
 });
 
+const hasAnyLinePayload = computed<boolean>(() => linePayloadKindMap.value.size > 0);
+
 function buildPayloadForLine(lineNumber: number): PayloadViewerRequest | null {
   const lines = contextResult.value?.lines ?? [];
   const idx = lines.findIndex((l) => l.lineNumber === lineNumber);
@@ -1516,6 +1518,8 @@ function lineGutterClass(line: { lineNumber: number; isTarget: boolean }): strin
 
 /** 下半部分固定列宽度：border 2 + pl 8 + 书签 16 + mr 4 + 行号 56 + mr 12 */
 const CONTEXT_STICKY_WIDTH = 98;
+/** 存在 JSON/SQL 徽标固定列时的额外宽度（w-[56px]） */
+const CONTEXT_PAYLOAD_COL_WIDTH = 56;
 
 /** 行号列（sticky）占用的宽度，需与模板中 w-[100px] 保持一致 */
 const MATCH_STICKY_WIDTH = 100;
@@ -1599,7 +1603,10 @@ function revealContextTarget(
   }
   targetEl.scrollIntoView({ block: "center" });
   if (container) {
-    revealFirstKeyword(container, targetEl, CONTEXT_STICKY_WIDTH);
+    const stickyWidth = hasAnyLinePayload.value
+      ? CONTEXT_STICKY_WIDTH + CONTEXT_PAYLOAD_COL_WIDTH
+      : CONTEXT_STICKY_WIDTH;
+    revealFirstKeyword(container, targetEl, stickyWidth);
   }
 }
 
@@ -3322,51 +3329,61 @@ onBeforeUnmount(() => {
 
                   <!-- Line Number Gutter -->
                   <span
-                    class="mr-3 w-14 shrink-0 select-none border-r border-slate-200 dark:border-slate-800 pr-2.5 text-right"
-                    :class="
+                    class="w-14 shrink-0 select-none text-right"
+                    :class="[
+                      hasAnyLinePayload
+                        ? 'pr-2'
+                        : 'mr-3 border-r border-slate-200 dark:border-slate-800 pr-2.5',
                       isLineInSelectedRange(line.lineNumber)
                         ? 'font-bold text-sky-600 dark:text-sky-400'
                         : isHighlightedTargetLine(line)
                           ? 'font-bold text-rose-600 dark:text-rose-400'
                           : bookmarkSet.has(line.lineNumber)
                             ? 'font-semibold text-amber-600 dark:text-amber-400'
-                            : 'text-slate-400 dark:text-slate-600'
-                    "
+                            : 'text-slate-400 dark:text-slate-600',
+                    ]"
                   >
                     {{ line.lineNumber }}
+                  </span>
+
+                  <!-- Sticky JSON / SQL Payload Badge Column (仅当前窗口存在载荷时显示) -->
+                  <span
+                    v-if="hasAnyLinePayload"
+                    class="mr-3 flex h-5 w-[56px] shrink-0 select-none items-center justify-center border-r border-slate-200 dark:border-slate-800 pr-2"
+                  >
+                    <button
+                      v-if="linePayloadKindMap.has(line.lineNumber)"
+                      type="button"
+                      :title="
+                        linePayloadKindMap.get(line.lineNumber) === 'sql'
+                          ? '一键格式化此行 SQL（自动配对 MyBatis 参数）'
+                          : '一键格式化查看此行 JSON 折叠树'
+                      "
+                      class="inline-flex items-center gap-0.5 whitespace-nowrap rounded border px-1 py-0 font-sans text-[9.5px] font-semibold leading-4 transition"
+                      :class="
+                        linePayloadKindMap.get(line.lineNumber) === 'sql'
+                          ? 'border-emerald-300/80 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/30'
+                          : 'border-sky-300/80 bg-sky-50 text-sky-700 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/30'
+                      "
+                      @click.stop="handleOpenLinePayload(line.lineNumber)"
+                    >
+                      <Database
+                        v-if="linePayloadKindMap.get(line.lineNumber) === 'sql'"
+                        class="h-2.5 w-2.5 shrink-0"
+                      />
+                      <Braces v-else class="h-2.5 w-2.5 shrink-0" />
+                      <span>{{
+                        linePayloadKindMap.get(line.lineNumber) === "sql"
+                          ? "SQL"
+                          : "JSON"
+                      }}</span>
+                    </button>
                   </span>
                 </div>
               </div>
 
               <!-- Line Content -->
               <span class="min-w-0 flex-1 select-text py-0.5">
-                <button
-                  v-if="linePayloadKindMap.has(line.lineNumber)"
-                  type="button"
-                  :title="
-                    linePayloadKindMap.get(line.lineNumber) === 'sql'
-                      ? '一键格式化此行 SQL（自动配对 MyBatis 参数）'
-                      : '一键格式化查看此行 JSON 折叠树'
-                  "
-                  class="mr-1.5 inline-flex shrink-0 select-none items-center gap-0.5 rounded border px-1 py-0 align-baseline font-sans text-[9.5px] font-semibold leading-4 transition"
-                  :class="
-                    linePayloadKindMap.get(line.lineNumber) === 'sql'
-                      ? 'border-emerald-300/80 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/30'
-                      : 'border-sky-300/80 bg-sky-50 text-sky-700 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/30'
-                  "
-                  @click.stop="handleOpenLinePayload(line.lineNumber)"
-                >
-                  <Database
-                    v-if="linePayloadKindMap.get(line.lineNumber) === 'sql'"
-                    class="h-2.5 w-2.5"
-                  />
-                  <Braces v-else class="h-2.5 w-2.5" />
-                  {{
-                    linePayloadKindMap.get(line.lineNumber) === "sql"
-                      ? "SQL"
-                      : "JSON"
-                  }}
-                </button>
                 <template
                   v-for="(seg, sIdx) in buildSegments(line.content, line.ranges)"
                   :key="sIdx"
